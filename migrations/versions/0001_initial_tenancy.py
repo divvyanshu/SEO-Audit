@@ -1,15 +1,31 @@
-"""Initial schema with row-level security.
+"""Baseline schema with row-level security.
 
 Revision ID: 0001
-Create Date: milestone 2
+Create Date: milestone 3 (squashed; originally milestone 2)
 
-The table DDL is taken from the models' metadata, which is a deliberate choice
-for the BASELINE revision only: duplicating ~200 lines of column definitions
-here would give two sources of truth that drift. Every later revision is
-explicit.
+**This is a pre-release baseline and it tracks the models.** The table DDL
+comes from the models' metadata rather than being written out here, and new
+tables are folded into this revision rather than added by a new one. That is
+deliberate while no database exists anywhere: a migration history whose only
+consumer is a test database that is created and thrown away on every run is
+bookkeeping, not safety, and keeping hand-written DDL in step with the models
+for a schema still changing weekly only invites the two to disagree.
 
-The RLS policies are written out in full, because they are the actual subject
-of this migration and Alembic cannot express them.
+A real attempt at an incremental revision proved the point: `0002` added a
+column that this revision's `create_all` had already created from the model, so
+a fresh database and an upgraded one ended up with different histories for the
+same schema. The honest resolution before release is to squash, not to make the
+baseline lie about what it creates.
+
+**This stops at the first deployed database.** From then on this file is frozen
+and every change is its own explicit revision with its own `op.add_column` /
+`op.create_table`, because at that point a migration is the only thing standing
+between a schema change and someone's data.
+
+The RLS policies are written out in full either way: they are the actual
+subject of this migration, Alembic cannot express them, and they are applied by
+walking `models.TENANT_TABLES`, so a tenant table added without a policy is
+caught by tests/test_tenancy.py.
 """
 
 from __future__ import annotations
@@ -60,9 +76,10 @@ def upgrade() -> None:
         # Without it, anything connecting as the owner silently sees everything,
         # and the policies become decoration.
         op.execute(f"alter table {table} force row level security")
-        # current_setting(..., true) returns NULL when unset rather than
-        # raising, and `NULL = anything` is NULL, so an unscoped session sees
-        # no rows. Failing closed is the whole point.
+        # Fails closed. With the setting unset, current_setting(..., true)
+        # returns the empty STRING and ''::uuid raises - verified by
+        # tests/test_tenancy.py. An unscoped session therefore cannot read
+        # rows, it errors, which is louder than silently returning none.
         op.execute(
             f"""
             create policy {table}_tenant on {table}

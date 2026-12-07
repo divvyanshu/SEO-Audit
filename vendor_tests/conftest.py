@@ -59,6 +59,24 @@ def _is_time_sensitive(function) -> bool:
 # into a different layout. Each is a deliberate scope decision, recorded rather
 # than quietly deselected — if one of these starts mattering, the fix is to
 # vendor what it needs, not to delete the entry.
+# Whole vendored test MODULES that cannot even be imported here, because they
+# import a sibling upstream module we have not vendored. Import errors happen at
+# collection time, before any marker hook runs, so these have to be ignored
+# rather than skipped. Same discipline as _OUT_OF_SCOPE below: recorded with a
+# reason, not deleted, so a later milestone that vendors the missing module just
+# removes the entry.
+_UNIMPORTABLE = {
+    "test_parse_html_hardening.py":
+        "imports render_page (headless-browser rendering); that is pipeline "
+        "stage 4 and gated on cost, so it is not vendored before milestone 7",
+    "test_parse_html_multiple_robots.py":
+        "imports drift_compare, part of upstream's file-based drift reporting; "
+        "we replace that with finding_state in the database (spec SS3)",
+}
+
+collect_ignore = list(_UNIMPORTABLE)
+
+
 _OUT_OF_SCOPE = {
     "test_script_runs_as_a_program":
         "invokes scripts/page_checks.py as a CLI; we vendor the module at "
@@ -67,6 +85,10 @@ _OUT_OF_SCOPE = {
         "needs google_auth, which is Tier 2 and not vendored until milestone 5",
     "test_save_oauth_token_ignores_fchmod_oserror":
         "needs google_auth, which is Tier 2 and not vendored until milestone 5",
+    "test_news_cap_does_not_replace_the_url_limit":
+        "asserts upstream's skills/seo-sitemap/SKILL.md documents the limit; "
+        "that is documentation for upstream's CLI shell, which we discard, so "
+        "there is no SKILL.md here to check the code against",
 }
 
 

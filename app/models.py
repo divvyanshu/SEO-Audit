@@ -134,6 +134,12 @@ class Finding(Base):
     count: Mapped[Optional[int]] = mapped_column(Integer)
     is_heuristic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The URL pattern this page stood for at the time of the run. A denormalised
+    # snapshot on purpose: cluster membership shifts as a site grows, so storing
+    # it per finding is what makes a past report reproducible. Deliberately NOT
+    # part of the fingerprint - see app/urlpattern.py on why clusters are a
+    # reporting layer and never an identity.
+    url_pattern: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -202,6 +208,45 @@ class UsageEvent(Base):
     __table_args__ = (Index("ix_usage_org_time", "org_id", "occurred_at"),)
 
 
+class UrlPattern(Base):
+    """One URL shape observed on one run, with observed and audited counts.
+
+    Both counts are stored because the product claim depends on telling them
+    apart. "This affects 1,240 pages matching /stocks/{slug}" is an inference
+    from however many of those 1,240 were actually fetched; `urls_audited`
+    records that number so a report can hedge honestly. And when the run could
+    not enumerate the whole site, `count_is_lower_bound` says that `urls_seen`
+    is a floor rather than a total.
+    """
+
+    __tablename__ = "url_patterns"
+
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    site_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sites.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("runs.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    pattern: Mapped[str] = mapped_column(Text, primary_key=True)
+    urls_seen: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    urls_audited: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    count_is_lower_bound: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    representative_url: Mapped[Optional[str]] = mapped_column(Text)
+
+    __table_args__ = (Index("ix_url_patterns_site", "site_id", "urls_seen"),)
+
+    @property
+    def is_extrapolated(self) -> bool:
+        return self.urls_audited < self.urls_seen
+
+
 # Tables carrying tenant data. RLS is asserted over exactly this list, and the
 # test that walks it is what stops a new table shipping without a policy.
 #
@@ -217,6 +262,7 @@ TENANT_TABLES = (
     "runs",
     "findings",
     "finding_state",
+    "url_patterns",
     "usage_events",
 )
 
@@ -229,5 +275,6 @@ TENANT_KEY = {
     "runs": "org_id",
     "findings": "org_id",
     "finding_state": "org_id",
+    "url_patterns": "org_id",
     "usage_events": "org_id",
 }

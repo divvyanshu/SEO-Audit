@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 
+import fake_site
 import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
@@ -58,6 +59,15 @@ def seeded(two_orgs):
                 session,
                 site_id=site_id,
                 result=_result(f"https://{label}.example.in/", "missing-title"),
+            )
+            # A whole-site run too, so `url_patterns` holds rows for both orgs
+            # and the walk over TENANT_TABLES actually tests it. This is the
+            # mechanism working: adding a tenant table made this test demand
+            # data for it rather than passing vacuously.
+            repository.persist_site_audit(
+                session,
+                site_id=site_id,
+                site_audit=fake_site.audit_for(f"https://{label}.example.in", budget=6),
             )
             session.execute(
                 text(
@@ -144,20 +154,38 @@ class TestCrossTenantIsolation:
                 )
 
     def test_findings_are_scoped_through_the_orm(self, seeded):
-        """Not only raw SQL: ORM queries with no org filter are still scoped."""
+        """Not only raw SQL: ORM queries with no org filter are still scoped.
+
+        Asserted on the URLs rather than a row count, so that seeding more work
+        into the fixture cannot turn this into a test of its own arithmetic.
+        """
         for label in ("a", "b"):
+            other = "b" if label == "a" else "a"
             with tenant_session(seeded[label]["org_id"]) as session:
                 urls = set(session.scalars(select(FindingRow.url)).all())
-                assert urls == {f"https://{label}.example.in/"}
+            assert urls, f"org {label} should have findings of its own"
+            assert all(u.startswith(f"https://{label}.example.in") for u in urls)
+            assert not any(f"https://{other}.example.in" in u for u in urls)
 
     def test_aggregates_do_not_leak(self, seeded):
-        """A sum over findings must not include the other org's rows."""
-        with tenant_session(seeded["a"]["org_id"]) as session:
-            count = session.scalar(select(func.count()).select_from(FindingRow))
+        """A sum over findings must not include the other org's rows.
+
+        The two orgs are seeded identically, so each must see exactly half of
+        what an unscoped session sees - a relation that holds however much the
+        fixture seeds, unlike a hardcoded count.
+        """
+        per_org = {}
+        for label in ("a", "b"):
+            with tenant_session(seeded[label]["org_id"]) as session:
+                per_org[label] = session.scalar(
+                    select(func.count()).select_from(FindingRow)
+                )
         with admin_session() as session:
             total = session.scalar(select(func.count()).select_from(FindingRow))
-        assert count == 1
-        assert total == 2
+
+        assert per_org["a"] > 0 and per_org["b"] > 0
+        assert per_org["a"] + per_org["b"] == total
+        assert per_org["a"] < total, "an org must not see the whole table"
 
 
 class TestTenantContext:

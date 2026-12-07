@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.findings import AuditResult
-from app.models import Finding, FindingState, Run, Site
+from app.models import Finding, FindingState, Run, Site, UrlPattern
 
 
 class SiteNotVerified(Exception):
@@ -94,8 +94,20 @@ def start_run(
     return run
 
 
-def record_findings(session: Session, run: Run, result: AuditResult) -> None:
-    """Write one page's findings against a run."""
+def record_findings(
+    session: Session,
+    run: Run,
+    result: AuditResult,
+    *,
+    url_pattern: str | None = None,
+) -> None:
+    """Write one page's findings against a run.
+
+    `url_pattern` is the shape this page stood for, when the page was reached
+    through a clustered site plan. It is stored per finding so an old report
+    stays reproducible after the site grows and the clusters shift. It is
+    deliberately absent from the fingerprint - see app/urlpattern.py.
+    """
     for item in result.findings:
         session.add(
             Finding(
@@ -111,6 +123,7 @@ def record_findings(session: Session, run: Run, result: AuditResult) -> None:
                 count=item.count,
                 is_heuristic=item.is_heuristic,
                 fingerprint=item.fingerprint,
+                url_pattern=url_pattern,
             )
         )
     run.pages_crawled = (run.pages_crawled or 0) + 1
@@ -222,5 +235,102 @@ def open_findings(session: Session, site_id: uuid.UUID) -> list[FindingState]:
             .where(FindingState.site_id == site_id)
             .where(FindingState.status.in_(("open", "regressed")))
             .order_by(FindingState.first_seen_at)
+        ).all()
+    )
+
+
+def record_patterns(session: Session, run: Run, site_audit) -> list[UrlPattern]:
+    """Store this run's URL clusters, with observed and audited counts.
+
+    Only clusters that were actually sampled are stored. A cluster the budget
+    never reached contributes no findings, so a row claiming it was examined
+    would overstate the run's coverage.
+    """
+    rows: list[UrlPattern] = []
+    lower_bound = not site_audit.plan.inventory.complete
+    for cluster in site_audit.plan.clusters:
+        if not cluster.sampled:
+            continue
+        row = UrlPattern(
+            org_id=run.org_id,
+            site_id=run.site_id,
+            run_id=run.id,
+            pattern=cluster.pattern,
+            urls_seen=cluster.urls_seen,
+            urls_audited=cluster.urls_audited,
+            count_is_lower_bound=lower_bound,
+            representative_url=cluster.representative(),
+        )
+        session.add(row)
+        rows.append(row)
+    session.flush()
+    return rows
+
+
+def persist_site_audit(
+    session: Session,
+    *,
+    site_id: uuid.UUID,
+    site_audit,
+    trigger: str = "user",
+) -> RunDelta:
+    """Persist a whole-site run: patterns, findings, state reconciliation.
+
+    One transaction, so a crash leaves no half-written run for the scheduler to
+    reason about.
+
+    Pages that failed to audit are recorded on the run as a note rather than
+    failing it. A site run that fetched 40 of 42 pages produced 40 pages of
+    real findings, and throwing those away because two returned 500s would be
+    the wrong trade. The run is only marked failed when nothing was audited at
+    all, because then there is nothing to report and silence would read as a
+    clean bill of health.
+    """
+    run = start_run(
+        session,
+        site_id=site_id,
+        kind="site",
+        trigger=trigger,
+        pages_budget=site_audit.plan.budget,
+    )
+    record_patterns(session, run, site_audit)
+
+    for outcome in site_audit.outcomes:
+        if outcome.result is None:
+            continue
+        record_findings(session, run, outcome.result, url_pattern=outcome.pattern)
+
+    delta = reconcile_state(session, run)
+
+    failures = site_audit.failures
+    if failures and not site_audit.results:
+        finish_run(
+            session,
+            run,
+            error=f"every audited page failed ({len(failures)} of {len(failures)})",
+        )
+        return delta
+
+    note = None
+    if failures:
+        note = (
+            f"{len(failures)} of {len(site_audit.outcomes)} audited page(s) failed: "
+            + "; ".join(f"{o.url} ({o.error})" for o in failures[:5])
+        )
+    finish_run(session, run)
+    if note:
+        # Kept on the completed run: the digest has to be able to say the run
+        # was partial, and "done with notes" is the truth here.
+        run.error = note
+        session.flush()
+    return delta
+
+
+def patterns_for_run(session: Session, run_id: uuid.UUID) -> list[UrlPattern]:
+    return list(
+        session.scalars(
+            select(UrlPattern)
+            .where(UrlPattern.run_id == run_id)
+            .order_by(UrlPattern.urls_seen.desc(), UrlPattern.pattern)
         ).all()
     )

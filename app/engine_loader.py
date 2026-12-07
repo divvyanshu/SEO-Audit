@@ -25,8 +25,10 @@ if str(ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(ENGINE_DIR))
 
 # Imported after the path insertion, hence the noqa.
+from crawl_site import crawl_site  # noqa: E402
 from fetch_page import fetch_page  # noqa: E402
 from page_checks import CHECKS, SECURITY_CHECKS, run_checks  # noqa: E402
+from sitemap_discovery import discover_sitemaps  # noqa: E402
 from url_safety import (  # noqa: E402
     URLSafetyError,
     validate_public_url_strict,
@@ -36,6 +38,8 @@ __all__ = [
     "CHECKS",
     "SECURITY_CHECKS",
     "URLSafetyError",
+    "crawl_site",
+    "discover_sitemaps",
     "fetch_page",
     "run_checks",
     "validate_public_url_strict",

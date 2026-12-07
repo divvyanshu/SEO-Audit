@@ -23,6 +23,9 @@ that works, and is the single place allowed to import these names.
 | `url_safety.py` | 1,953 | SSRF protection, DNS-rebinding mitigation, DNS-pinned fetching. The reason we vendored rather than wrote our own: we fetch URLs that strangers submit, from inside our own network. |
 | `page_checks.py` | 1,540 | `run_checks(html, url, headers)` — pure function, 47 SEO checks plus security checks. No network, no filesystem. |
 | `fetch_page.py` | 474 | Safe fetch wrapper. Always called with `public_only=True` for user-supplied URLs. |
+| `crawl_site.py` | 1,417 | `crawl_site(...)` — robots-respecting BFS crawl with sitemap discovery. Has a `fetcher` injection point, which is how our crawl tests run offline. Caps itself at 500 pages. |
+| `sitemap_discovery.py` | 935 | `discover_sitemaps(...)` — robots.txt and sitemap index walking, with redaction of URLs carrying secrets. |
+| `parse_html.py` | 1,289 | HTML extraction used by `crawl_site`; vendored as its dependency, not for its own sake. |
 
 ## Upgrading
 
