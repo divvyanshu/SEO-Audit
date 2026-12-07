@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seo-agent"
+version = "0.1.0"
+description = "SEO agent for Indian financial-content sites."
+requires-python = ">=3.11"
+
+dependencies = [
+  # Engine dependencies, pinned to match vendored claude-seo's own floors.
+  "beautifulsoup4>=4.15.0,<5.0.0",
+  "requests>=2.34.2,<3.0.0",
+  "idna>=3.20,<4.0.0",
+  "lxml>=6.1.3,<7.0.0",
+  "lxml_html_clean>=0.4.5,<1.0.0",
+  "urllib3>=2.8.0,<3.0.0",
+  # Our API layer.
+  "fastapi>=0.120.0,<1.0.0",
+  "uvicorn>=0.38.0,<1.0.0",
+  "pydantic>=2.12.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2.0,<10.0.0", "httpx>=0.28.0,<1.0.0"]
+
+[tool.setuptools]
+# Stated explicitly: `engine/` is vendored code kept importable via sys.path
+# (see app/engine_loader.py), not a package, and `vendor_tests/` is tests.
+# Without this, setuptools' flat-layout discovery sees four top-level dirs and
+# refuses to guess.
+packages = ["app", "engine_ext"]
+
+[tool.pytest.ini_options]
+# vendor_tests is included, but its conftest deselects time-sensitive tests
+# unless `-m perf` is passed. See vendor_tests/conftest.py.
+testpaths = ["tests", "vendor_tests"]
+markers = [
+  "perf: time-sensitive test with a wall-clock assertion; run on an idle machine",
+]
+filterwarnings = ["ignore::DeprecationWarning"]
