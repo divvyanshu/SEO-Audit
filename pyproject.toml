@@ -20,10 +20,23 @@ dependencies = [
   "fastapi>=0.120.0,<1.0.0",
   "uvicorn>=0.38.0,<1.0.0",
   "pydantic>=2.12.0,<3.0.0",
+  # Persistence. psycopg 3 ("psycopg[binary]") rather than psycopg2: SQLAlchemy
+  # 2.x drives it through the postgresql+psycopg dialect, which app/db.py
+  # normalises every DATABASE_URL to.
+  "SQLAlchemy>=2.1.0,<3.0.0",
+  "psycopg[binary]>=3.3.0,<4.0.0",
+  "alembic>=1.20.0,<2.0.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.2.0,<10.0.0", "httpx>=0.28.0,<1.0.0"]
+dev = [
+  "pytest>=9.2.0,<10.0.0",
+  "httpx>=0.28.0,<1.0.0",
+  # Embedded Postgres server binaries as a wheel. Tests need real Postgres
+  # (RLS cannot be expressed on SQLite) without asking anyone to install or run
+  # a database first. Test-only, never a runtime dependency.
+  "pgserver>=0.2.0,<1.0.0",
+]
 
 [tool.setuptools]
 # Stated explicitly: `engine/` is vendored code kept importable via sys.path
