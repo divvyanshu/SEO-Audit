@@ -146,6 +146,32 @@ def urls_under(origin: str) -> list[str]:
     return [u.replace(ORIGIN, origin.rstrip("/")) for u in all_urls()]
 
 
+def auth_for(origin: str, *, verified_days_ago: int = 0):
+    """A crawl authorisation for the fake site.
+
+    Minted through the real `verification.authorise`, not constructed directly.
+    A test helper that fabricated the capability would make the tests pass
+    while leaving the gate untested - so this builds a verified site and goes
+    through the same door production uses.
+    """
+    import datetime as dt
+    from dataclasses import dataclass
+    from typing import Optional
+
+    from app.verification import authorise
+
+    @dataclass
+    class _Site:
+        origin: str
+        verified_at: Optional[dt.datetime]
+        verify_method: Optional[str]
+
+    verified_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(
+        days=verified_days_ago
+    )
+    return authorise(_Site(origin=origin, verified_at=verified_at, verify_method="dns_txt"))
+
+
 def inventory_for(origin: str, *, complete: bool = True):
     """A ready-made inventory, so a test can plan without any fetching."""
     from app.crawl import Inventory
@@ -180,6 +206,8 @@ def audit_for(origin: str, *, budget: int = 8, complete: bool = True):
     from app.crawl import audit_site, plan_site
 
     plan = plan_site(
-        origin, budget=budget, inventory=inventory_for(origin, complete=complete)
+        auth_for(origin),
+        budget=budget,
+        inventory=inventory_for(origin, complete=complete),
     )
     return audit_site(plan, auditor=auditor_for(origin))

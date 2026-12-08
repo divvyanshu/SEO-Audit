@@ -80,6 +80,15 @@ class Site(Base):
     verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     verify_method: Mapped[Optional[str]] = mapped_column(Text)
     verify_token: Mapped[str] = mapped_column(Text, nullable=False)
+    # When ownership was last CHECKED, successfully or not, as distinct from
+    # `verified_at` which is when it last succeeded. Both are needed: a site
+    # verified three weeks ago and re-checked unsuccessfully an hour ago is in
+    # a different situation from one nobody has looked at since.
+    verification_checked_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    # Why the last check failed, shown to the owner. Cleared on success.
+    verification_error: Mapped[Optional[str]] = mapped_column(Text)
     vertical: Mapped[str] = mapped_column(Text, nullable=False, default="finance_in")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

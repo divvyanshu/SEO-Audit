@@ -20,6 +20,11 @@ One honest inefficiency: pages fetched during discovery are fetched again when
 audited, because `crawl_site` returns metadata and not bodies. Keeping the
 discovery budget small bounds the waste, and both fetches are metered, so the
 cost is visible rather than hidden.
+
+**Nothing here fetches without a `CrawlAuthorisation`** (spec SS6). The origin
+is taken FROM the authorisation rather than passed alongside it, so there is no
+call that can mix a licence for one domain with a request for another. See
+app/verification.py on why this is a capability instead of a boolean.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 from app import audit as audit_module
 from app.engine_loader import URLSafetyError, crawl_site, validate_public_url_strict
 from app.findings import AuditResult
+from app.verification import CrawlAuthorisation, SiteNotVerified
 from app.urlpattern import (
     DEFAULT_ROUND_SAMPLES_PER_PATTERN,
     DEFAULT_MIN_SIBLINGS,
@@ -86,6 +92,7 @@ class SitePlan:
     inventory: Inventory
     clusters: tuple[Cluster, ...]
     budget: int
+    auth: CrawlAuthorisation
 
     @property
     def origin(self) -> str:
@@ -118,7 +125,7 @@ class SitePlan:
 
 
 def discover(
-    origin: str,
+    auth: CrawlAuthorisation,
     *,
     discovery_budget: int = DEFAULT_DISCOVERY_BUDGET,
     max_depth: int = 4,
@@ -126,9 +133,13 @@ def discover(
 ) -> Inventory:
     """Enumerate the site's URLs. Raises CrawlBlocked if robots.txt says no.
 
+    Takes an authorisation, not an origin: the only site this can crawl is the
+    one whose ownership was proved.
+
     `fetcher` is the vendored crawler's own injection point for offline tests;
     production never passes it.
     """
+    origin = auth.origin
     # The strict check resolves DNS and pins the result, which is the defence
     # against a name that answers one way for the validator and another for the
     # fetch. It only applies when we are actually going to the network: an
@@ -191,7 +202,7 @@ def discover(
 
 
 def plan_site(
-    origin: str,
+    auth: CrawlAuthorisation,
     *,
     budget: int,
     discovery_budget: int = DEFAULT_DISCOVERY_BUDGET,
@@ -208,7 +219,13 @@ def plan_site(
     """
     if inventory is None:
         inventory = discover(
-            origin, discovery_budget=discovery_budget, fetcher=fetcher
+            auth, discovery_budget=discovery_budget, fetcher=fetcher
+        )
+    elif not auth.covers(inventory.origin):
+        # A re-plan must not be a way to pair one site's authorisation with
+        # another site's inventory.
+        raise SiteNotVerified(
+            f"authorisation for {auth.origin} does not cover {inventory.origin}"
         )
 
     effective = max(0, min(budget, MAX_AUDIT_PAGES))
@@ -219,7 +236,9 @@ def plan_site(
         round_samples_per_pattern=round_samples_per_pattern,
         priority=priority,
     )
-    return SitePlan(inventory=inventory, clusters=tuple(sampled), budget=effective)
+    return SitePlan(
+        inventory=inventory, clusters=tuple(sampled), budget=effective, auth=auth
+    )
 
 
 @dataclass(frozen=True)
@@ -317,6 +336,19 @@ def audit_site(
     outcomes: list[PageOutcome] = []
     for cluster in plan.clusters:
         for url in cluster.sampled:
+            # Re-checked per URL rather than once per run. Discovery follows
+            # redirects and sitemaps, both of which can name a host the
+            # authorisation never covered.
+            if not plan.auth.covers(url):
+                outcomes.append(
+                    PageOutcome(
+                        url=url,
+                        pattern=cluster.pattern,
+                        result=None,
+                        error=f"unauthorised: {url} is outside {plan.auth.origin}",
+                    )
+                )
+                continue
             try:
                 result = run_one(url)
             except audit_module.AuditError as exc:
@@ -337,7 +369,7 @@ def audit_site(
 
 
 def crawl_and_audit(
-    origin: str,
+    auth: CrawlAuthorisation,
     *,
     budget: int,
     discovery_budget: int = DEFAULT_DISCOVERY_BUDGET,
@@ -346,6 +378,6 @@ def crawl_and_audit(
 ) -> SiteAudit:
     """Convenience: plan then audit. The entry point a worker job calls."""
     plan = plan_site(
-        origin, budget=budget, discovery_budget=discovery_budget, fetcher=fetcher
+        auth, budget=budget, discovery_budget=discovery_budget, fetcher=fetcher
     )
     return audit_site(plan, auditor=auditor)

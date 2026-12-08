@@ -27,7 +27,9 @@ def _audit(origin: str, *, budget: int = 8, tickers=None, complete: bool = True)
         pages_fetched=0,
         sitemap_urls_count=len(urls) if complete else 0,
     )
-    plan = crawl.plan_site(origin, budget=budget, inventory=inventory)
+    plan = crawl.plan_site(
+        fake_site.auth_for(origin), budget=budget, inventory=inventory
+    )
     return crawl.audit_site(plan, auditor=fake_site.auditor_for(origin))
 
 

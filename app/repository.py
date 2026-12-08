@@ -15,17 +15,16 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import verification
 from app.findings import AuditResult
 from app.models import Finding, FindingState, Run, Site, UrlPattern
 
 
-class SiteNotVerified(Exception):
-    """A run was requested for a site whose ownership is unproven.
-
-    Groundwork for milestone 4, enforced from the start because the safe
-    default is the one you do not have to remember to add later: an unverified
-    site is a domain we have no standing to crawl.
-    """
+# Defined in app.verification, which owns the rule, and re-exported here
+# because `start_run` is one of the two places that enforces it. One exception
+# type for one condition: a caller catching it does not need to know whether it
+# came from the database check or the capability check.
+SiteNotVerified = verification.SiteNotVerified
 
 
 @dataclass
@@ -332,5 +331,91 @@ def patterns_for_run(session: Session, run_id: uuid.UUID) -> list[UrlPattern]:
             select(UrlPattern)
             .where(UrlPattern.run_id == run_id)
             .order_by(UrlPattern.urls_seen.desc(), UrlPattern.pattern)
+        ).all()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Ownership verification bookkeeping (spec SS6).
+# ---------------------------------------------------------------------------
+
+
+def add_site(
+    session: Session,
+    *,
+    org_id: uuid.UUID,
+    origin: str,
+    vertical: str = "finance_in",
+) -> Site:
+    """Register a site. Unverified, and therefore uncrawlable, by construction.
+
+    `verified_at` is left NULL. There is no argument to set it, because a
+    caller that could assert its own verification would make the whole check
+    optional.
+    """
+    site = Site(
+        org_id=org_id,
+        origin=origin.rstrip("/"),
+        verify_token=verification.new_token(),
+        vertical=vertical,
+    )
+    session.add(site)
+    session.flush()
+    return site
+
+
+def rotate_verify_token(session: Session, site: Site) -> Site:
+    """Issue a fresh token, invalidating anything published for the old one.
+
+    For when a token leaks, or an owner wants to start over. Deliberately does
+    NOT clear `verified_at`: a site that is verified now stays crawlable until
+    the next re-verification, which will fail against the old record and stop
+    it then. Un-verifying immediately would punish the owner for rotating.
+    """
+    site.verify_token = verification.new_token()
+    session.flush()
+    return site
+
+
+def record_verification(
+    session: Session,
+    site: Site,
+    result: "verification.VerificationResult",
+) -> Site:
+    """Store the outcome of a verification attempt.
+
+    On failure `verified_at` is cleared, which is what actually stops the
+    crawling: the spec's rule is that a site failing re-verification stops being
+    crawled, and domains do change hands. The error is kept so the owner can be
+    told what went wrong rather than just that it did.
+    """
+    site.verification_checked_at = result.checked_at
+    if result.ok:
+        site.verified_at = result.checked_at
+        site.verify_method = result.method
+        site.verification_error = None
+    else:
+        site.verified_at = None
+        site.verification_error = f"{result.method}: {result.detail}"
+    session.flush()
+    return site
+
+
+def sites_due_for_reverification(
+    session: Session, *, now: datetime | None = None
+) -> list[Site]:
+    """Verified sites whose proof is old enough to re-check.
+
+    Only sites that are currently verified: one that already failed has nothing
+    to re-check on a schedule, it is waiting on its owner.
+    """
+    moment = now or _now()
+    cutoff = moment - verification.REVERIFY_AFTER
+    return list(
+        session.scalars(
+            select(Site)
+            .where(Site.verified_at.is_not(None))
+            .where(Site.verified_at <= cutoff)
+            .order_by(Site.verified_at)
         ).all()
     )

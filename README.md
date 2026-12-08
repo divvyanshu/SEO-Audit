@@ -1,9 +1,10 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 3** of the
+SEO agent for Indian financial-content sites. Through **milestone 4** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
-row-level security, and whole-site runs that cluster URLs by shape and audit
-representatives instead of every page.
+row-level security, whole-site runs that cluster URLs by shape and audit
+representatives instead of every page, and site crawling gated on proven
+ownership.
 
 ## Status
 
@@ -12,21 +13,43 @@ representatives instead of every page.
 | 1. Vendor Tier 1 engine, perf tests quarantined, `POST /audit` returns real findings | **done** |
 | 2. Postgres, tenancy, RLS, cross-tenant leak test | **done** |
 | 3. Crawl + URL-pattern clustering + budget | **done** |
-| 4. Ownership verification | not started |
+| 4. Ownership verification | **done** |
 | 5. GSC OAuth + encrypted token store | not started |
 | 6. Scheduler + fingerprint drift + digest | not started |
 | 7. `engine_ext` vertical checks | seam wired, no checks yet |
 | 8. Proposals + approval diff | not started |
 
-There is no auth yet, and `POST /audit` is unauthenticated and will fetch any
-URL it is given. **Do not expose this.** Tenancy exists in the database, but
-nothing yet proves that a caller owns the site they ask about — that is
-milestone 4.
+There is still no caller authentication, so **do not expose this.** The
+arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
+set (`1`, `true`, `yes` or `on`); without it `POST /audit` answers 403
+`unverified_audit_disabled`, and `/health` reports which way it is set. Site
+runs go through `app/runner.py`, which cannot be called at all for a site whose
+ownership has not been proven.
 
 On a real run against altstock.in: 63 URLs discovered from one page fetch (the
 sitemap did the work), clustered into 17 shapes, 12 pages audited. The three
 templates — `/company/{slug}` (32 pages), `/insights/{slug}` (10),
 `/sector/{slug}` (7) — are reported once each rather than 49 times.
+
+## Ownership verification
+
+Nothing crawls a site until its owner has proven they control it. Three methods
+are implemented, each checked against a per-site token:
+
+| Method | What the owner publishes |
+|---|---|
+| `dns_txt` | `seo-verify=<token>` in a TXT record on the host or its apex |
+| `file` | the token as the whole body of `/.well-known/seo-verify-<token>` |
+| `meta` | `<meta name="seo-verify" content="<token>">` on the homepage |
+
+`gsc` (Search Console) raises `VerificationUnsupported` until milestone 5 brings
+OAuth. A verification lasts 30 days and is re-checked from day 23.
+
+The gate is a capability, not a flag. `verification.authorise(site)` either
+returns a `CrawlAuthorisation` or raises `SiteNotVerified`, and every crawl
+entry point takes that object as its first argument, so there is no code path
+that reaches the network without one. A test asserts the fetcher is called zero
+times for an unverified site, which is the property that actually matters.
 
 ## Layout
 
@@ -39,6 +62,8 @@ app/
   audit.py          fetch + check + normalise (one page)
   urlpattern.py     cluster URLs by path shape; spend a page budget
   crawl.py          discover -> cluster -> budget -> audit (whole site)
+  verification.py   ownership proof; mints the CrawlAuthorisation capability
+  runner.py         verify a site, or authorise-then-crawl-then-persist
   models.py         SQLAlchemy models, tenant-scoped
   db.py             tenant_session — the only sanctioned way to read tenant data
   repository.py     persisting runs, findings and the fingerprint state machine
@@ -94,6 +119,11 @@ check orphans its history and breaks drift detection.
 `repository.py` takes an `org_id` to filter by — the database does that, via
 RLS policies that are both enabled and *forced*. `admin_session` bypasses it and
 is for migrations and tests.
+
+**Nothing crawls an unverified site.** The capability is a required argument,
+not a boolean anyone can forget to check, and it is minted in exactly one
+place. Tests have no backdoor into `authorise()`; the fake site mints through
+the real function.
 
 **URL patterns are a reporting layer, never an identity.** Cluster membership
 changes as a site grows, so fingerprints stay per-URL. Hanging identity off a

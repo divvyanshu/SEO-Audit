@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import audit as audit_module
+from app import main
 from app.audit import AuditError, audit_html, audit_url
 from app.findings import canonical_for_fingerprint, fingerprint, is_heuristic
 from app.main import app
@@ -228,6 +229,15 @@ class TestAuditUrlWithStubbedFetch:
 
 
 class TestEndpoint:
+    @pytest.fixture(autouse=True)
+    def _allow_unverified(self, monkeypatch):
+        """These tests exercise the endpoint, so they switch it on explicitly.
+
+        Autouse and scoped to this class, so the default-off behaviour is what
+        the rest of the suite (and anyone deploying) sees.
+        """
+        monkeypatch.setenv(main.UNVERIFIED_AUDIT_FLAG, "1")
+
     def test_health_reports_the_vendored_commit(self):
         response = client.get("/health")
         assert response.status_code == 200
@@ -268,3 +278,48 @@ class TestEndpoint:
 
     def test_missing_url_is_a_validation_error(self):
         assert client.post("/audit", json={}).status_code == 422
+
+
+class TestArbitraryUrlAuditIsOffByDefault:
+    """Milestone 4: the drive-by case is closed by default, not by a warning.
+
+    `POST /audit` fetches whatever URL it is handed, unauthenticated. The
+    ownership verification that makes whole-site runs safe cannot apply to it
+    until there is auth to attach an org to, so until then it refuses unless an
+    operator turns it on deliberately.
+    """
+
+    def test_it_refuses_with_403_when_the_flag_is_unset(self, monkeypatch):
+        monkeypatch.delenv(main.UNVERIFIED_AUDIT_FLAG, raising=False)
+        response = client.post("/audit", json={"url": "https://example.in/"})
+        assert response.status_code == 403
+        assert response.json()["detail"]["kind"] == "unverified_audit_disabled"
+
+    def test_a_falsy_value_does_not_enable_it(self, monkeypatch):
+        for value in ("", "0", "false", "no", "off", "maybe"):
+            monkeypatch.setenv(main.UNVERIFIED_AUDIT_FLAG, value)
+            assert client.post("/audit", json={"url": "https://example.in/"}).status_code == 403
+
+    def test_the_usual_truthy_values_enable_it(self, monkeypatch):
+        for value in ("1", "true", "TRUE", "yes", "on"):
+            monkeypatch.setenv(main.UNVERIFIED_AUDIT_FLAG, value)
+            assert main.unverified_audit_allowed() is True
+
+    def test_health_says_whether_it_is_enabled(self, monkeypatch):
+        """An operator should be able to see the posture without probing it."""
+        monkeypatch.delenv(main.UNVERIFIED_AUDIT_FLAG, raising=False)
+        assert client.get("/health").json()["unverified_audit_enabled"] is False
+        monkeypatch.setenv(main.UNVERIFIED_AUDIT_FLAG, "1")
+        assert client.get("/health").json()["unverified_audit_enabled"] is True
+
+    def test_refusal_happens_before_any_fetch(self, monkeypatch):
+        monkeypatch.delenv(main.UNVERIFIED_AUDIT_FLAG, raising=False)
+        calls = []
+
+        def spy(url, **kwargs):
+            calls.append(url)
+            raise AssertionError("must not fetch")
+
+        monkeypatch.setattr(audit_module, "fetch_page", spy)
+        client.post("/audit", json={"url": "https://example.in/"})
+        assert calls == []

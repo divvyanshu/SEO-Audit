@@ -1,13 +1,21 @@
-"""FastAPI app — milestone 1.
+"""FastAPI app.
 
-One endpoint that audits one page. No database, no tenancy, no auth yet: those
-are milestone 2, and adding them is the point at which this stops being a
-script with an HTTP interface.
+`POST /audit` fetches one arbitrary page on request, with no authentication and
+no ownership check. That is the drive-by case milestone 4 exists to remove, so
+it is **off unless explicitly switched on**:
+
+    SEO_AGENT_ALLOW_UNVERIFIED_AUDIT=1
+
+Default-off rather than documented-as-dangerous. A README warning does not
+survive someone deploying this to see if it runs; a 403 does. Whole-site runs
+have no such escape hatch - they go through `app.runner`, which requires a
+verified site (spec SS6).
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -23,8 +31,19 @@ logger = logging.getLogger("seo-agent")
 app = FastAPI(
     title="SEO agent",
     version="0.1.0",
-    description="Single-page SEO audit. Milestone 1 of the build spec.",
+    description="Single-page SEO audit. Whole-site runs require a verified site.",
 )
+
+# Read per request rather than at import, so a test (or an operator) can change
+# it without reloading the module, and so the value in effect is the current
+# one rather than whatever was set when the process booted.
+UNVERIFIED_AUDIT_FLAG = "SEO_AGENT_ALLOW_UNVERIFIED_AUDIT"
+
+
+def unverified_audit_allowed() -> bool:
+    return os.environ.get(UNVERIFIED_AUDIT_FLAG, "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
 
 
 class AuditRequest(BaseModel):
@@ -69,11 +88,27 @@ def health() -> dict[str, Any]:
         "engine_vendor_commit": vendor_commit(),
         "engine_checks": len(CHECKS) + len(SECURITY_CHECKS),
         "ext_checks": engine_ext.registered_check_count(),
+        "unverified_audit_enabled": unverified_audit_allowed(),
     }
 
 
 @app.post("/audit", response_model=AuditResponse)
 def post_audit(request: AuditRequest) -> AuditResponse:
+    if not unverified_audit_allowed():
+        # 403 and not 404: the endpoint exists, and saying so plainly is more
+        # useful to the operator who has to switch it on than pretending it
+        # does not.
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "kind": "unverified_audit_disabled",
+                "message": (
+                    "Auditing an arbitrary URL is disabled. Site ownership must "
+                    "be verified first (see app/verification.py). For local "
+                    f"development set {UNVERIFIED_AUDIT_FLAG}=1."
+                ),
+            },
+        )
     try:
         result = audit_url(request.url)
     except AuditError as exc:

@@ -24,7 +24,7 @@ class TestDiscovery:
         """The cost claim, made testable: plan a 40-page site in ~6 requests."""
         fetcher = fake_site.make_fetcher()
         inventory = crawl.discover(
-            fake_site.ORIGIN, discovery_budget=3, fetcher=fetcher
+            fake_site.auth_for(fake_site.ORIGIN), discovery_budget=3, fetcher=fetcher
         )
 
         assert inventory.complete is True
@@ -38,7 +38,7 @@ class TestDiscovery:
     def test_without_a_sitemap_counts_are_flagged_as_lower_bounds(self):
         fetcher = fake_site.make_fetcher(with_sitemap=False)
         inventory = crawl.discover(
-            fake_site.ORIGIN, discovery_budget=5, fetcher=fetcher
+            fake_site.auth_for(fake_site.ORIGIN), discovery_budget=5, fetcher=fetcher
         )
         assert inventory.complete is False
         assert inventory.size <= 5
@@ -47,7 +47,7 @@ class TestDiscovery:
     def test_robots_disallow_blocks_the_crawl(self):
         fetcher = fake_site.make_fetcher(robots_body="User-agent: *\nDisallow: /\n")
         inventory = crawl.discover(
-            fake_site.ORIGIN, discovery_budget=5, fetcher=fetcher
+            fake_site.auth_for(fake_site.ORIGIN), discovery_budget=5, fetcher=fetcher
         )
         # Nothing was crawled, and the reason is recorded rather than silently
         # looking like an empty site.
@@ -68,20 +68,20 @@ class TestDiscovery:
             }
 
         with pytest.raises(crawl.CrawlBlocked) as caught:
-            crawl.discover(fake_site.ORIGIN, fetcher=broken)
+            crawl.discover(fake_site.auth_for(fake_site.ORIGIN), fetcher=broken)
         assert "blocked crawl, not an empty site" in str(caught.value)
 
     def test_refuses_a_non_public_origin(self):
         """SSRF guard applies to crawling, not just single-page audits."""
         for origin in ("http://127.0.0.1/", "http://169.254.169.254/", "http://10.0.0.1/"):
             with pytest.raises(URLSafetyError):
-                crawl.discover(origin, fetcher=fake_site.make_fetcher())
+                crawl.discover(fake_site.auth_for(origin), fetcher=fake_site.make_fetcher())
 
 
 class TestPlanning:
     def _plan(self, budget: int, **kw):
         return crawl.plan_site(
-            fake_site.ORIGIN,
+            fake_site.auth_for(fake_site.ORIGIN),
             budget=budget,
             discovery_budget=3,
             fetcher=fake_site.make_fetcher(),
@@ -107,11 +107,14 @@ class TestPlanning:
     def test_replanning_does_not_crawl_again(self):
         fetcher = fake_site.make_fetcher()
         first = crawl.plan_site(
-            fake_site.ORIGIN, budget=5, discovery_budget=3, fetcher=fetcher
+            fake_site.auth_for(fake_site.ORIGIN),
+            budget=5,
+            discovery_budget=3,
+            fetcher=fetcher,
         )
         before = len(fetcher.requested)
         second = crawl.plan_site(
-            fake_site.ORIGIN, budget=20, inventory=first.inventory
+            fake_site.auth_for(fake_site.ORIGIN), budget=20, inventory=first.inventory
         )
         assert len(fetcher.requested) == before
         assert len(second.pages_to_audit()) > len(first.pages_to_audit())
@@ -129,7 +132,7 @@ class TestPlanning:
 class TestSiteAudit:
     def _audit(self, budget: int = 12):
         plan = crawl.plan_site(
-            fake_site.ORIGIN,
+            fake_site.auth_for(fake_site.ORIGIN),
             budget=budget,
             discovery_budget=3,
             fetcher=fake_site.make_fetcher(),
@@ -167,7 +170,7 @@ class TestSiteAudit:
 
     def test_one_bad_page_does_not_lose_the_rest(self):
         plan = crawl.plan_site(
-            fake_site.ORIGIN,
+            fake_site.auth_for(fake_site.ORIGIN),
             budget=12,
             discovery_budget=3,
             fetcher=fake_site.make_fetcher(),
@@ -189,7 +192,7 @@ class TestSiteAudit:
 
     def test_crawl_and_audit_runs_end_to_end(self):
         audit = crawl.crawl_and_audit(
-            fake_site.ORIGIN,
+            fake_site.auth_for(fake_site.ORIGIN),
             budget=8,
             discovery_budget=3,
             fetcher=fake_site.make_fetcher(),
