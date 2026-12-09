@@ -11,7 +11,7 @@ stops a stranger using us to hammer a third party's site.
 The less obvious job is that it makes the product honest. A finding about a site
 is only worth sending to someone who can act on it.
 
-Four methods, three implemented here:
+Four methods, all implemented:
 
 | method    | what the owner publishes                                |
 |-----------|---------------------------------------------------------|
@@ -20,8 +20,10 @@ Four methods, three implemented here:
 | `meta`    | `<meta name="seo-verify" content="<token>">` on the home page |
 | `gsc`     | the origin appears in the user's own Search Console     |
 
-`gsc` is the strongest and the cheapest for the customer, but it needs the
-OAuth connection from milestone 5, so it raises here rather than pretending.
+`gsc` is the strongest and the cheapest for the customer - Google already
+made them prove it, so there is nothing to publish. It needs the OAuth
+connection, so the caller passes in the properties the connected account can
+see; this module decides what they prove and never fetches them itself.
 
 **The capability, not just a flag.** `authorise()` is the only thing that mints
 a `CrawlAuthorisation`, and `app.crawl` will not fetch anything without one. A
@@ -64,7 +66,11 @@ FETCH_TIMEOUT_SECONDS = 10
 MAX_VERIFY_FILE_BYTES = 4096
 
 METHODS = ("dns_txt", "file", "meta", "gsc")
-IMPLEMENTED_METHODS = ("dns_txt", "file", "meta")
+IMPLEMENTED_METHODS = ("dns_txt", "file", "meta", "gsc")
+# The methods an owner can set up with nothing but their own domain. `gsc`
+# additionally requires a connected Google account, so a site with no
+# connection has to fall back to one of these.
+SELF_SERVE_METHODS = ("dns_txt", "file", "meta")
 
 
 class SiteNotVerified(Exception):
@@ -77,7 +83,11 @@ class SiteNotVerified(Exception):
 
 
 class VerificationUnsupported(Exception):
-    """The method is real but not wired up yet (`gsc`, until milestone 5)."""
+    """A verification method was asked for that this build cannot perform.
+
+    Kept now that all four methods exist, because it is still the right answer
+    for a method name that is real but unavailable in a given deployment.
+    """
 
 
 def new_token() -> str:
@@ -155,9 +165,16 @@ def instructions(origin: str, token: str, method: str) -> dict[str, Any]:
             "note": "In the <head> of the home page.",
         }
     if method == "gsc":
-        raise VerificationUnsupported(
-            "Search Console verification needs the Google connection (milestone 5)"
-        )
+        return {
+            "method": method,
+            "action": "connect_google",
+            "note": (
+                "Connect the Google account that owns this property in Search "
+                "Console. Nothing to publish: we read the ownership Google "
+                "already recorded. Adding the property without verifying it "
+                "there is not enough."
+            ),
+        }
     raise ValueError(f"unknown verification method: {method!r}")
 
 
@@ -371,6 +388,63 @@ def check_meta(
     return VerificationResult(False, "meta", "no verification meta tag found", _now())
 
 
+def check_gsc(
+    origin: str,
+    *,
+    properties: Optional[list[Any]] = None,
+    connected: bool = True,
+) -> VerificationResult:
+    """Decide what a connected account's Search Console properties prove.
+
+    Takes the properties rather than fetching them: the token store, the
+    refresh dance and the HTTP call all live in `app.gsc` and `app.oauth`, and
+    keeping them out of here is what lets the decision - which is the part with
+    the security consequence - be tested exhaustively without a network or a
+    database.
+
+    The consequence worth stating: a property the account merely *added* proves
+    nothing, because anyone can add any domain to their own Search Console. The
+    failure message says so explicitly, since "not found" would send a customer
+    hunting for a typo that is not there.
+    """
+    from app import gsc  # local import: verification must not depend on HTTP
+
+    if not connected:
+        return VerificationResult(
+            False,
+            "gsc",
+            "no Google account is connected for this site; connect one or use "
+            + ", ".join(SELF_SERVE_METHODS),
+            _now(),
+        )
+    found = list(properties or [])
+    owner = gsc.owning_property(found, origin)
+    if owner is not None:
+        return VerificationResult(
+            True,
+            "gsc",
+            f"Search Console property {owner.site_url} ({owner.permission_level})",
+            _now(),
+        )
+    weak = gsc.unverified_match(found, origin)
+    if weak is not None:
+        return VerificationResult(
+            False,
+            "gsc",
+            f"the connected account has {weak.site_url} as "
+            f"{weak.permission_level}, which does not prove ownership; verify "
+            "the property in Search Console first",
+            _now(),
+        )
+    return VerificationResult(
+        False,
+        "gsc",
+        f"no Search Console property of the connected account covers {origin} "
+        f"({len(found)} propert{'y' if len(found) == 1 else 'ies'} visible)",
+        _now(),
+    )
+
+
 def verify(
     origin: str,
     token: str,
@@ -389,8 +463,10 @@ def verify(
     if method == "meta":
         return check_meta(origin, token, fetcher=io.get("fetcher"), html=io.get("html"))
     if method == "gsc":
-        raise VerificationUnsupported(
-            "Search Console verification needs the Google connection (milestone 5)"
+        return check_gsc(
+            origin,
+            properties=io.get("properties"),
+            connected=io.get("connected", io.get("properties") is not None),
         )
     raise ValueError(f"unknown verification method: {method!r}")
 

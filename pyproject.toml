@@ -29,6 +29,9 @@ dependencies = [
   # Ownership verification. The dns_txt method resolves TXT records directly;
   # the stdlib has no resolver.
   "dnspython>=2.8.0,<3.0.0",
+  # Encrypting customer credentials before they reach the database.
+  # AES-GCM from `cryptography.hazmat`; see app/crypto.py.
+  "cryptography>=46.0.0,<48.0.0",
 ]
 
 [project.optional-dependencies]

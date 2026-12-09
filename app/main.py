@@ -10,6 +10,16 @@ Default-off rather than documented-as-dangerous. A README warning does not
 survive someone deploying this to see if it runs; a 403 does. Whole-site runs
 have no such escape hatch - they go through `app.runner`, which requires a
 verified site (spec SS6).
+
+**Why there is a Google callback route but no "connect" route.** Milestone 5
+added the OAuth flow, and only half of it can exist safely before
+authentication does. The callback is a browser redirect from Google: it cannot
+carry one of our sessions, and it does not need to, because `state` plus PKCE
+authenticate it and the org is read from the stored flow rather than from the
+request. Starting a flow is the opposite - it takes an org id, and an
+unauthenticated endpoint that accepts one would let anyone attach a Google
+account to any tenant. So until there is a login, flows are started from the
+operator side through `app.runner.begin_google_connection` and finished here.
 """
 
 from __future__ import annotations
@@ -22,7 +32,9 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
+from app import oauth, repository, runner
 from app.audit import AuditError, audit_url
+from app.db import tenant_session
 from app.engine_loader import CHECKS, SECURITY_CHECKS, vendor_commit
 
 logging.basicConfig(level=logging.INFO)
@@ -89,7 +101,72 @@ def health() -> dict[str, Any]:
         "engine_checks": len(CHECKS) + len(SECURITY_CHECKS),
         "ext_checks": engine_ext.registered_check_count(),
         "unverified_audit_enabled": unverified_audit_allowed(),
+        "google_oauth_configured": oauth.is_configured(),
     }
+
+
+@app.get("/oauth/google/callback")
+def google_callback(
+    state: Optional[str] = None,
+    code: Optional[str] = None,
+    error: Optional[str] = None,
+) -> dict[str, Any]:
+    """Finish a Google authorisation.
+
+    Unauthenticated by necessity and safe by construction: the only way to
+    reach a tenant's data here is to present a `state` that tenant's own flow
+    created, which is single-use and expires. The org is taken from the state
+    rather than from anything else in the request, and the session is scoped to
+    it, so RLS has the final say.
+
+    `error` is what Google sends when the customer declines. It is a normal
+    outcome, not a failure of ours, so it answers 400 with the reason rather
+    than 500.
+    """
+    if error:
+        raise HTTPException(
+            status_code=400,
+            detail={"kind": "authorisation_declined", "message": error},
+        )
+    if not state or not code:
+        raise HTTPException(
+            status_code=400,
+            detail={"kind": "invalid_callback", "message": "state and code are required"},
+        )
+    try:
+        org_id = oauth.org_of_state(state)
+    except oauth.OAuthError:
+        raise HTTPException(
+            status_code=400, detail={"kind": "invalid_state", "message": "malformed state"}
+        )
+
+    try:
+        with tenant_session(org_id) as session:
+            token = runner.complete_google_connection(session, state=state, code=code)
+            account = token.account_email
+    except repository.OAuthStateInvalid as exc:
+        # Unknown, expired, replayed, or belonging to another org. One answer
+        # for all four: distinguishing them is free information for a prober.
+        raise HTTPException(
+            status_code=400, detail={"kind": "invalid_state", "message": str(exc)}
+        )
+    except oauth.OAuthConfigError as exc:
+        raise HTTPException(
+            status_code=503, detail={"kind": "oauth_not_configured", "message": str(exc)}
+        )
+    except oauth.OAuthError as exc:
+        logger.info("google callback failed: %s", exc)
+        raise HTTPException(
+            status_code=502, detail={"kind": "oauth_exchange_failed", "message": str(exc)}
+        )
+    except ValueError:
+        # `tenant_session` rejects an org id that is not a UUID.
+        raise HTTPException(
+            status_code=400, detail={"kind": "invalid_state", "message": "malformed state"}
+        )
+
+    logger.info("connected a Google account for org %s", org_id)
+    return {"status": "connected", "account_email": account}
 
 
 @app.post("/audit", response_model=AuditResponse)

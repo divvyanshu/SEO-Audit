@@ -10,14 +10,22 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import verification
+from app import crypto, oauth, verification
 from app.findings import AuditResult
-from app.models import Finding, FindingState, Run, Site, UrlPattern
+from app.models import (
+    Finding,
+    FindingState,
+    OAuthState,
+    OAuthToken,
+    Run,
+    Site,
+    UrlPattern,
+)
 
 
 # Defined in app.verification, which owns the rule, and re-exported here
@@ -419,3 +427,303 @@ def sites_due_for_reverification(
             .order_by(Site.verified_at)
         ).all()
     )
+
+
+# ---------------------------------------------------------------------------
+# The encrypted token store (spec SS5).
+#
+# Secrets are sealed by `app.crypto` before they are handed to SQLAlchemy, so
+# no plaintext credential is ever bound to a statement, logged by the engine,
+# or written to a WAL segment. Each value is bound to its own row's org and
+# provider, which means a ciphertext copied into another tenant's row will not
+# open - RLS stops the read, and the AAD stops the forgery.
+# ---------------------------------------------------------------------------
+
+# Default lifetime of a pending authorisation. Long enough for a customer to
+# read a consent screen and pick an account, short enough that an abandoned
+# flow is not a credential-shaped row sitting around for a day.
+OAUTH_STATE_TTL = timedelta(minutes=15)
+
+
+class OAuthStateInvalid(Exception):
+    """A callback's `state` is unknown, expired, or already used.
+
+    One exception for all three, because the response is the same and because
+    telling a caller which of the three it was is free information for anyone
+    probing the callback.
+    """
+
+
+def _oauth_aad(org_id: uuid.UUID | str, provider: str, purpose: str) -> bytes:
+    """The authenticated context for a sealed value in this schema.
+
+    Derived only from immutable row identity. If this ever grows a component
+    that a request can influence, a ciphertext stops being bound to its row.
+    """
+    return crypto.aad_for(str(org_id), provider, purpose)
+
+
+def create_oauth_state(
+    session: Session,
+    *,
+    org_id: uuid.UUID,
+    redirect_uri: str,
+    verifier: str,
+    provider: str = "google",
+    site_id: uuid.UUID | None = None,
+    ttl: timedelta = OAUTH_STATE_TTL,
+    now: datetime | None = None,
+) -> OAuthState:
+    """Record one pending authorisation and return it, `state` included."""
+    moment = now or _now()
+    keyring = crypto.keyring_from_env()
+    state = oauth.new_state(org_id)
+    row = OAuthState(
+        state=state,
+        org_id=org_id,
+        provider=provider,
+        code_verifier_sealed=crypto.encrypt(
+            verifier, aad=_oauth_aad(org_id, provider, "pkce"), keyring=keyring
+        ),
+        key_id=keyring.active_id,
+        redirect_uri=redirect_uri,
+        site_id=site_id,
+        created_at=moment,
+        expires_at=moment + ttl,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def claim_oauth_state(
+    session: Session, state: str, *, now: datetime | None = None
+) -> tuple[OAuthState, str]:
+    """Consume a pending authorisation, returning it and the PKCE verifier.
+
+    Single-use by construction: the row is marked consumed in the same
+    transaction that reads it, so a replayed callback - the CSRF case this
+    parameter exists for - finds a row it cannot use. The lookup is by primary
+    key on a tenant-scoped session, so a state belonging to another org is
+    simply not there.
+    """
+    moment = now or _now()
+    row = session.get(OAuthState, state)
+    if row is None:
+        raise OAuthStateInvalid("unknown or expired authorisation state")
+    if row.consumed_at is not None:
+        raise OAuthStateInvalid("this authorisation state has already been used")
+    expires_at = row.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= moment:
+        raise OAuthStateInvalid("this authorisation expired; start again")
+    verifier = crypto.decrypt(
+        row.code_verifier_sealed,
+        aad=_oauth_aad(row.org_id, row.provider, "pkce"),
+    )
+    row.consumed_at = moment
+    session.flush()
+    return row, verifier
+
+
+def sweep_oauth_states(session: Session, *, now: datetime | None = None) -> int:
+    """Delete expired and consumed flows. Returns how many went."""
+    moment = now or _now()
+    rows = list(
+        session.scalars(
+            select(OAuthState).where(
+                (OAuthState.expires_at <= moment) | (OAuthState.consumed_at.is_not(None))
+            )
+        ).all()
+    )
+    for row in rows:
+        session.delete(row)
+    session.flush()
+    return len(rows)
+
+
+def save_oauth_token(
+    session: Session,
+    *,
+    org_id: uuid.UUID,
+    account_email: str,
+    refresh_token: str,
+    access_token: str | None = None,
+    expires_in: int | None = None,
+    scopes: str = "",
+    provider: str = "google",
+    now: datetime | None = None,
+) -> OAuthToken:
+    """Store or replace a connection, sealing both tokens.
+
+    Reconnecting the same Google account overwrites the row rather than adding
+    one: the newest grant is the only one worth keeping, and two rows for one
+    account is an invitation to refresh the dead one.
+    """
+    moment = now or _now()
+    keyring = crypto.keyring_from_env()
+    aad = _oauth_aad(org_id, provider, "refresh_token")
+    row = session.scalars(
+        select(OAuthToken)
+        .where(OAuthToken.provider == provider)
+        .where(OAuthToken.account_email == account_email)
+    ).one_or_none()
+    if row is None:
+        row = OAuthToken(
+            org_id=org_id,
+            provider=provider,
+            account_email=account_email,
+            refresh_token_sealed="",
+            key_id=keyring.active_id,
+            created_at=moment,
+        )
+        session.add(row)
+    row.refresh_token_sealed = crypto.encrypt(refresh_token, aad=aad, keyring=keyring)
+    row.key_id = keyring.active_id
+    row.scopes = scopes
+    row.status = "active"
+    row.status_detail = None
+    row.updated_at = moment
+    if access_token:
+        _seal_access_token(row, access_token, expires_in, moment, keyring)
+    else:
+        row.access_token_sealed = None
+        row.access_token_expires_at = None
+    session.flush()
+    return row
+
+
+def _seal_access_token(
+    row: OAuthToken,
+    access_token: str,
+    expires_in: int | None,
+    moment: datetime,
+    keyring: crypto.Keyring,
+) -> None:
+    row.access_token_sealed = crypto.encrypt(
+        access_token,
+        aad=_oauth_aad(row.org_id, row.provider, "access_token"),
+        keyring=keyring,
+    )
+    row.access_token_expires_at = moment + timedelta(seconds=int(expires_in or 3600))
+
+
+def get_oauth_token(
+    session: Session, *, provider: str = "google", account_email: str | None = None
+) -> OAuthToken | None:
+    """The org's active connection, or None. RLS supplies the org."""
+    query = (
+        select(OAuthToken)
+        .where(OAuthToken.provider == provider)
+        .where(OAuthToken.status == "active")
+        .order_by(OAuthToken.updated_at.desc())
+    )
+    if account_email is not None:
+        query = query.where(OAuthToken.account_email == account_email)
+    return session.scalars(query).first()
+
+
+def oauth_refresh_token(session: Session, row: OAuthToken) -> str:
+    """Unseal the refresh token. The only place it becomes plaintext."""
+    return crypto.decrypt(
+        row.refresh_token_sealed,
+        aad=_oauth_aad(row.org_id, row.provider, "refresh_token"),
+    )
+
+
+def cached_access_token(
+    session: Session, row: OAuthToken, *, now: datetime | None = None
+) -> str | None:
+    """A still-usable access token, or None if there is none to use.
+
+    "Usable" leaves a safety margin: a token expiring in thirty seconds is one
+    that will expire in the middle of the next crawl, so it does not count.
+    """
+    if not row.access_token_sealed or row.access_token_expires_at is None:
+        return None
+    moment = now or _now()
+    expires_at = row.access_token_expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at - timedelta(seconds=oauth.ACCESS_TOKEN_SKEW_SECONDS) <= moment:
+        return None
+    return crypto.decrypt(
+        row.access_token_sealed,
+        aad=_oauth_aad(row.org_id, row.provider, "access_token"),
+    )
+
+
+def store_access_token(
+    session: Session,
+    row: OAuthToken,
+    access_token: str,
+    *,
+    expires_in: int | None = None,
+    now: datetime | None = None,
+) -> OAuthToken:
+    moment = now or _now()
+    _seal_access_token(row, access_token, expires_in, moment, crypto.keyring_from_env())
+    row.last_used_at = moment
+    session.flush()
+    return row
+
+
+def mark_oauth_invalid(
+    session: Session, row: OAuthToken, detail: str, *, now: datetime | None = None
+) -> OAuthToken:
+    """Record that Google has stopped honouring this grant.
+
+    The sealed refresh token is kept rather than deleted. It is useless to an
+    attacker and it is the evidence that lets support tell a customer which
+    account stopped working, which "the row is gone" cannot.
+    """
+    row.status = "invalid"
+    row.status_detail = detail
+    row.access_token_sealed = None
+    row.access_token_expires_at = None
+    row.updated_at = now or _now()
+    session.flush()
+    return row
+
+
+def delete_oauth_token(session: Session, row: OAuthToken) -> None:
+    """Forget a connection entirely. For a customer who disconnects."""
+    session.delete(row)
+    session.flush()
+
+
+def oauth_tokens_on_old_keys(
+    session: Session, *, keyring: crypto.Keyring | None = None
+) -> list[OAuthToken]:
+    """Rows still sealed with a non-active key, for a re-encryption pass.
+
+    Reads `key_id`, which is stored in the clear precisely so this sweep does
+    not have to decrypt every row to find the few it needs to rewrite.
+    """
+    ring = keyring or crypto.keyring_from_env()
+    active = ring.active_id
+    return list(
+        session.scalars(select(OAuthToken).where(OAuthToken.key_id != active)).all()
+    )
+
+
+def reseal_oauth_token(
+    session: Session, row: OAuthToken, *, now: datetime | None = None
+) -> OAuthToken:
+    """Re-encrypt one row under the active key. Idempotent."""
+    keyring = crypto.keyring_from_env()
+    plaintext = oauth_refresh_token(session, row)
+    row.refresh_token_sealed = crypto.encrypt(
+        plaintext,
+        aad=_oauth_aad(row.org_id, row.provider, "refresh_token"),
+        keyring=keyring,
+    )
+    # The access token is cheap to re-derive, so it is dropped rather than
+    # re-sealed: less code on a path that handles plaintext.
+    row.access_token_sealed = None
+    row.access_token_expires_at = None
+    row.key_id = keyring.active_id
+    row.updated_at = now or _now()
+    session.flush()
+    return row

@@ -21,8 +21,34 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
+from app import crypto
 from app import db as db_module
 from app.models import TENANT_TABLES
+
+
+@pytest.fixture(scope="session", autouse=True)
+def secret_keys():
+    """Two keys for the whole test session, so rotation is the default state.
+
+    `k2` is active (it comes first) and `k1` is retained for reads, which is
+    the configuration a real deployment is in mid-rotation: anything sealed
+    here is sealed under a key that is not the only one loaded.
+
+    Session-scoped and set on `os.environ` directly rather than through
+    monkeypatch, because the session-scoped database fixtures seed encrypted
+    rows and would otherwise run before a function-scoped key fixture existed.
+    A test needing a particular keyring sets the variable itself.
+    """
+    spec = f"k2:{crypto.generate_key()},k1:{crypto.generate_key()}"
+    previous = os.environ.get(crypto.KEY_ENV)
+    os.environ[crypto.KEY_ENV] = spec
+    try:
+        yield crypto.parse_keyring(spec)
+    finally:
+        if previous is None:
+            os.environ.pop(crypto.KEY_ENV, None)
+        else:
+            os.environ[crypto.KEY_ENV] = previous
 
 
 @pytest.fixture(scope="session")

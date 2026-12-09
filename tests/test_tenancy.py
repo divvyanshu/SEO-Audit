@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
-from app import repository
+from app import oauth, repository
 from app.db import admin_session, tenant_session
 from app.findings import AuditResult, Finding, fingerprint
 from app.models import TENANT_KEY, TENANT_TABLES, Finding as FindingRow, Site
@@ -75,6 +75,26 @@ def seeded(two_orgs):
                     " cost_micros) values (:org, :site, 'page_fetch', 1, 1200)"
                 ),
                 {"org": str(org_id), "site": str(site_id)},
+            )
+            # A Google connection and an in-flight authorisation. Seeded for
+            # the same reason as the site run above: these tables hold the
+            # most sensitive rows in the schema, and a vacuous pass on them
+            # would be the worst place to have one.
+            repository.save_oauth_token(
+                session,
+                org_id=org_id,
+                account_email=f"owner@{label}.example.in",
+                refresh_token=f"refresh-token-for-{label}",
+                access_token=f"access-token-for-{label}",
+                expires_in=3600,
+                scopes=oauth.GSC_SCOPE,
+            )
+            repository.create_oauth_state(
+                session,
+                org_id=org_id,
+                redirect_uri="https://app.example/oauth/callback",
+                verifier=oauth.new_code_verifier(),
+                site_id=site_id,
             )
     return two_orgs
 

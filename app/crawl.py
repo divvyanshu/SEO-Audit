@@ -375,9 +375,19 @@ def crawl_and_audit(
     discovery_budget: int = DEFAULT_DISCOVERY_BUDGET,
     fetcher: Optional[Callable[..., dict[str, Any]]] = None,
     auditor: Optional[Callable[[str], AuditResult]] = None,
+    priority: Optional[Mapping[str, float]] = None,
 ) -> SiteAudit:
-    """Convenience: plan then audit. The entry point a worker job calls."""
+    """Convenience: plan then audit. The entry point a worker job calls.
+
+    `priority` is Search Console impression data when the site has a Google
+    connection. It reorders which URLs inside a cluster get sampled and changes
+    nothing about which clusters exist or what the run claims to have covered.
+    """
     plan = plan_site(
-        auth, budget=budget, discovery_budget=discovery_budget, fetcher=fetcher
+        auth,
+        budget=budget,
+        discovery_budget=discovery_budget,
+        fetcher=fetcher,
+        priority=priority,
     )
     return audit_site(plan, auditor=auditor)

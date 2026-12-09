@@ -256,6 +256,107 @@ class UrlPattern(Base):
         return self.urls_audited < self.urls_seen
 
 
+
+class OAuthToken(Base):
+    """A customer's Google credential, encrypted at rest (spec SS5).
+
+    One row per (org, provider, Google account). Not per site: one Google
+    account commonly owns several properties, and making the customer
+    re-authorise for each site would be both annoying and a worse security
+    story (more grants, more tokens).
+
+    Nothing here holds a usable secret. The two token columns carry sealed
+    envelopes from `app.crypto`, bound to this row's org and provider, so a
+    leaked dump yields nothing and a ciphertext moved between rows fails to
+    open. `key_id` is stored in the clear on purpose: a re-encryption pass
+    needs to find rows on an old key without decrypting every one of them.
+
+    The access token is cached rather than required. It is short-lived and
+    always re-derivable from the refresh token, so losing it costs one HTTP
+    round trip; the refresh token is the thing that actually matters.
+    """
+
+    __tablename__ = "oauth_tokens"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False, default="google")
+    # Which account the customer connected. Shown in the UI so they can tell
+    # whether the right Google account is linked, and needed to detect that
+    # someone reconnected with a different one.
+    account_email: Mapped[str] = mapped_column(Text, nullable=False)
+    refresh_token_sealed: Mapped[str] = mapped_column(Text, nullable=False)
+    access_token_sealed: Mapped[Optional[str]] = mapped_column(Text)
+    access_token_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    scopes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    # active | revoked | invalid. `invalid` is what a failed refresh leaves
+    # behind: the token is gone at Google's end and the customer has to
+    # reconnect, which is a different conversation from one they revoked.
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
+    status_detail: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint(
+            "org_id", "provider", "account_email", name="uq_oauth_org_provider_account"
+        ),
+        Index("ix_oauth_org_provider", "org_id", "provider", "status"),
+    )
+
+    @property
+    def is_active(self) -> bool:
+        return self.status == "active"
+
+
+class OAuthState(Base):
+    """One in-flight OAuth authorisation, from redirect to callback.
+
+    Short-lived server-side state, kept in the database rather than a cookie or
+    in-process memory for three reasons: the callback can land on a different
+    worker than the one that started the flow, `state` has to be verifiable
+    exactly once to stop CSRF, and the PKCE verifier must never reach the
+    browser.
+
+    Rows are consumed on use and swept after they expire; see
+    `app.repository.claim_oauth_state`.
+    """
+
+    __tablename__ = "oauth_states"
+
+    # The opaque `state` parameter, which is also the primary key: looking the
+    # row up IS the verification, so there is no path that checks it loosely.
+    state: Mapped[str] = mapped_column(Text, primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    provider: Mapped[str] = mapped_column(Text, nullable=False, default="google")
+    # PKCE. Sealed like any other secret: a leaked verifier plus an
+    # intercepted code is an account takeover.
+    code_verifier_sealed: Mapped[str] = mapped_column(Text, nullable=False)
+    key_id: Mapped[str] = mapped_column(Text, nullable=False)
+    redirect_uri: Mapped[str] = mapped_column(Text, nullable=False)
+    site_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sites.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_oauth_states_expiry", "expires_at"),)
+
+
+
 # Tables carrying tenant data. RLS is asserted over exactly this list, and the
 # test that walks it is what stops a new table shipping without a policy.
 #
@@ -273,6 +374,8 @@ TENANT_TABLES = (
     "finding_state",
     "url_patterns",
     "usage_events",
+    "oauth_tokens",
+    "oauth_states",
 )
 
 # How each table's rows are tied to an org, for the RLS policies and for the
@@ -286,4 +389,6 @@ TENANT_KEY = {
     "finding_state": "org_id",
     "url_patterns": "org_id",
     "usage_events": "org_id",
+    "oauth_tokens": "org_id",
+    "oauth_states": "org_id",
 }

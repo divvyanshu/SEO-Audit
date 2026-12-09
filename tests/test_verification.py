@@ -58,9 +58,12 @@ class TestInstructions:
         out = v.instructions("https://altstock.in", "TOK", "meta")
         assert out["tag"] == '<meta name="seo-verify" content="TOK">'
 
-    def test_gsc_is_declared_unsupported_rather_than_faked(self):
-        with pytest.raises(v.VerificationUnsupported):
-            v.instructions("https://altstock.in", "TOK", "gsc")
+    def test_gsc_instructions_tell_the_owner_to_connect_google(self):
+        """Milestone 5 replaced the refusal here with a real instruction."""
+        out = v.instructions("https://altstock.in", "TOK", "gsc")
+        assert out["action"] == "connect_google"
+        # The trap is worth naming in the UI, not just in the code.
+        assert "without verifying" in out["note"]
 
     def test_an_unknown_method_is_a_programming_error(self):
         with pytest.raises(ValueError):
@@ -350,3 +353,101 @@ class TestAuthorisationScope:
 
     def test_a_malformed_url_is_not_covered(self):
         assert not self._auth().covers("not-a-url")
+
+
+class TestGsc:
+    """What a connected account's Search Console properties do and do not prove.
+
+    These are pure decisions over a list of properties: the HTTP call and the
+    token store live in `app.gsc` and `app.repository`, which is what makes it
+    affordable to enumerate the cases that matter here.
+    """
+
+    def _prop(self, site_url, level="siteOwner"):
+        from app.gsc import Property
+
+        return Property(site_url=site_url, permission_level=level)
+
+    def test_a_domain_property_proves_the_apex(self):
+        result = v.check_gsc(
+            "https://altstock.in", properties=[self._prop("sc-domain:altstock.in")]
+        )
+        assert result.ok
+        assert "sc-domain:altstock.in" in result.detail
+
+    def test_a_domain_property_covers_subdomains(self):
+        assert v.check_gsc(
+            "https://www.altstock.in", properties=[self._prop("sc-domain:altstock.in")]
+        ).ok
+
+    def test_a_url_prefix_property_proves_its_own_host(self):
+        assert v.check_gsc(
+            "https://altstock.in", properties=[self._prop("https://altstock.in/")]
+        ).ok
+
+    def test_an_unverified_property_proves_nothing(self):
+        """The whole point of the method. Anyone can add any domain in GSC."""
+        result = v.check_gsc(
+            "https://altstock.in",
+            properties=[self._prop("https://altstock.in/", "siteUnverifiedUser")],
+        )
+        assert not result.ok
+        assert "does not prove ownership" in result.detail
+
+    def test_a_restricted_user_proves_nothing(self):
+        assert not v.check_gsc(
+            "https://altstock.in",
+            properties=[self._prop("https://altstock.in/", "siteRestrictedUser")],
+        ).ok
+
+    def test_a_delegated_full_user_is_accepted(self):
+        result = v.check_gsc(
+            "https://altstock.in",
+            properties=[self._prop("https://altstock.in/", "siteFullUser")],
+        )
+        assert result.ok
+        assert "siteFullUser" in result.detail
+
+    def test_another_domain_does_not_carry_over(self):
+        """Owning one site is not a licence to have another audited."""
+        result = v.check_gsc(
+            "https://altstock.in",
+            properties=[
+                self._prop("sc-domain:someone-else.in"),
+                self._prop("https://third-party.in/"),
+            ],
+        )
+        assert not result.ok
+        assert "2 properties visible" in result.detail
+
+    def test_a_lookalike_domain_is_not_a_subdomain(self):
+        """`notaltstock.in` ends with `altstock.in` as a string, not as a domain."""
+        assert not v.check_gsc(
+            "https://notaltstock.in", properties=[self._prop("sc-domain:altstock.in")]
+        ).ok
+
+    def test_no_connection_says_so_and_names_the_alternatives(self):
+        result = v.check_gsc("https://altstock.in", connected=False)
+        assert not result.ok
+        assert "no Google account is connected" in result.detail
+        for method in v.SELF_SERVE_METHODS:
+            assert method in result.detail
+
+    def test_verify_dispatches_to_gsc_without_a_token(self):
+        """The token is irrelevant here: Google already did the proving."""
+        result = v.verify(
+            "https://altstock.in",
+            "irrelevant-token",
+            "gsc",
+            properties=[self._prop("sc-domain:altstock.in")],
+        )
+        assert result.ok and result.method == "gsc"
+
+    def test_verify_with_no_properties_at_all_is_a_missing_connection(self):
+        assert "no Google account" in v.verify(
+            "https://altstock.in", "TOK", "gsc"
+        ).detail
+
+    def test_gsc_is_now_an_implemented_method(self):
+        assert "gsc" in v.IMPLEMENTED_METHODS
+        assert "gsc" not in v.SELF_SERVE_METHODS

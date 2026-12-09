@@ -1,10 +1,10 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 4** of the
+SEO agent for Indian financial-content sites. Through **milestone 5** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
-representatives instead of every page, and site crawling gated on proven
-ownership.
+representatives instead of every page, site crawling gated on proven ownership,
+and a Google connection whose credentials are encrypted at rest.
 
 ## Status
 
@@ -14,7 +14,7 @@ ownership.
 | 2. Postgres, tenancy, RLS, cross-tenant leak test | **done** |
 | 3. Crawl + URL-pattern clustering + budget | **done** |
 | 4. Ownership verification | **done** |
-| 5. GSC OAuth + encrypted token store | not started |
+| 5. GSC OAuth + encrypted token store | **done** |
 | 6. Scheduler + fingerprint drift + digest | not started |
 | 7. `engine_ext` vertical checks | seam wired, no checks yet |
 | 8. Proposals + approval diff | not started |
@@ -31,19 +31,81 @@ sitemap did the work), clustered into 17 shapes, 12 pages audited. The three
 templates — `/company/{slug}` (32 pages), `/insights/{slug}` (10),
 `/sector/{slug}` (7) — are reported once each rather than 49 times.
 
+## The Google connection
+
+OAuth gets us two things, and the second one is why it is worth the trouble:
+
+- **`gsc` verification.** The strongest ownership proof and the cheapest for
+  the customer, because Google already made them prove it. Nothing to publish.
+- **Impression-weighted sampling.** `gsc.top_pages` feeds
+  `urlpattern.allocate_budget(priority=...)`, so a limited budget looks at the
+  pages that actually get found. It reorders sampling *within* a cluster and
+  never changes which clusters exist, so what a run claims to have covered does
+  not move.
+
+Scope is `webmasters.readonly` plus `openid email` (only to show which account
+is linked). PKCE is used despite this being a confidential client. A property
+the account merely *added* in Search Console proves nothing - anyone can add
+any domain - so only `siteOwner` and `siteFullUser` count, and the failure
+message says which trap you fell into.
+
+A broken connection degrades rather than blocks: `search_priority` returns an
+empty map and the run proceeds with a flat priority. A refresh that Google
+answers with `invalid_grant` marks the row invalid so the next run asks the
+customer to reconnect; a 503 leaves the credential alone.
+
+### Secrets at rest
+
+Refresh tokens and PKCE verifiers are sealed by `app/crypto.py` before they
+reach SQLAlchemy, so no plaintext credential is ever bound to a statement or
+written to a WAL segment. Managed Postgres encrypts the disk; this is about the
+cases where the database hands the bytes over willingly - a leaked `pg_dump`, a
+backup in the wrong bucket, a read replica someone pointed a BI tool at.
+
+Each value is AES-256-GCM with the org and purpose as additional authenticated
+data, so a ciphertext lifted from one row and pasted into another fails to
+open. That closes a privilege-escalation path that confidentiality alone would
+leave: someone who can write a row but not read a key gains nothing.
+
+Keys live in `SEO_AGENT_SECRET_KEYS` as `id:base64`, highest priority first.
+The first encrypts, all of them decrypt, and the envelope records which one
+sealed it, so rotating is: prepend a new key, re-encrypt at leisure
+(`repository.oauth_tokens_on_old_keys` then `reseal_oauth_token`), drop the old
+one. Generate a key with:
+
+```powershell
+.\.venv\Scripts\python.exe -c "from app.crypto import generate_key; print(generate_key())"
+```
+
+### Environment
+
+```
+SEO_AGENT_SECRET_KEYS=k1:<base64>      # required to store a connection
+GOOGLE_OAUTH_CLIENT_ID=...
+GOOGLE_OAUTH_CLIENT_SECRET=...
+GOOGLE_OAUTH_REDIRECT_URI=https://.../oauth/google/callback
+```
+
+`/health` reports whether the Google client is configured. There is a callback
+route but deliberately no "connect" route: the callback is a browser redirect
+that `state` and PKCE authenticate, while starting a flow takes an org id, and
+an unauthenticated endpoint accepting one would let anyone attach a Google
+account to any tenant. Until there is a login, flows start from the operator
+side through `runner.begin_google_connection`.
+
 ## Ownership verification
 
-Nothing crawls a site until its owner has proven they control it. Three methods
-are implemented, each checked against a per-site token:
+Nothing crawls a site until its owner has proven they control it. All four
+methods now work; the first three are checked against a per-site token:
 
-| Method | What the owner publishes |
+| Method | What the owner does |
 |---|---|
-| `dns_txt` | `seo-verify=<token>` in a TXT record on the host or its apex |
-| `file` | the token as the whole body of `/.well-known/seo-verify-<token>` |
-| `meta` | `<meta name="seo-verify" content="<token>">` on the homepage |
+| `dns_txt` | publishes `seo-verify=<token>` as a TXT record on the host or its apex |
+| `file` | serves the token as the whole body of `/.well-known/seo-verify-<token>` |
+| `meta` | puts `<meta name="seo-verify" content="<token>">` on the homepage |
+| `gsc` | connects the Google account that owns the property (see above) |
 
-`gsc` (Search Console) raises `VerificationUnsupported` until milestone 5 brings
-OAuth. A verification lasts 30 days and is re-checked from day 23.
+A verification lasts 30 days and is re-checked from day 23.
 
 The gate is a capability, not a flag. `verification.authorise(site)` either
 returns a `CrawlAuthorisation` or raises `SiteNotVerified`, and every crawl
@@ -63,7 +125,10 @@ app/
   urlpattern.py     cluster URLs by path shape; spend a page budget
   crawl.py          discover -> cluster -> budget -> audit (whole site)
   verification.py   ownership proof; mints the CrawlAuthorisation capability
-  runner.py         verify a site, or authorise-then-crawl-then-persist
+  crypto.py         AES-GCM envelopes, row-bound, rotatable
+  oauth.py          Google OAuth with PKCE; an endpoint allowlist, not url_safety
+  gsc.py            Search Console: who owns what, and what gets impressions
+  runner.py         verify, connect, authorise-then-crawl-then-persist
   models.py         SQLAlchemy models, tenant-scoped
   db.py             tenant_session — the only sanctioned way to read tenant data
   repository.py     persisting runs, findings and the fingerprint state machine
@@ -111,6 +176,19 @@ machine-dependent budget. They are auto-detected and marked `perf`:
 else. We fetch URLs strangers supply, from inside our own network; that module
 is the only thing standing between this service and being an SSRF proxy.
 `audit_url` always passes `public_only=True`.
+
+The two exceptions are `app/oauth.py` and `app/gsc.py`, and they are exceptions
+because the invariant's purpose is "no attacker-chosen URL is ever fetched".
+Those modules talk to frozen module constants naming Google's endpoints, over
+POST, which the vendored fetcher cannot do. To stop that quietly becoming a
+general request path, each asserts its URL against an allowlist on the single
+way out - tested, including the metadata-service case.
+
+**Customer credentials are sealed before they reach the database.** `app/crypto.py`
+is the only place a token is encrypted or decrypted, and every value is bound
+to its row. A test reads the raw column as superuser and asserts the plaintext
+is absent; another transplants one org's ciphertext into another's row and
+shows it will not open.
 
 **Check ids are permanent.** Fingerprints are built from them, so renaming a
 check orphans its history and breaks drift detection.
