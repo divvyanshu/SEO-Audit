@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import crypto, oauth, verification
@@ -20,6 +21,7 @@ from app.findings import AuditResult
 from app.models import (
     Finding,
     FindingState,
+    Notification,
     OAuthState,
     OAuthToken,
     Run,
@@ -180,6 +182,7 @@ def reconcile_state(session: Session, run: Run) -> RunDelta:
                     check_id=finding.check_id,
                     url=finding.url,
                     severity=finding.severity,
+                    is_heuristic=finding.is_heuristic,
                     status="open",
                     first_seen_at=now,
                     last_seen_at=now,
@@ -190,11 +193,15 @@ def reconcile_state(session: Session, run: Run) -> RunDelta:
 
         state.last_seen_at = now
         state.severity = finding.severity
+        # Refreshed with severity: a vendor upgrade that promotes a heuristic
+        # to a real rule should stop the email hedging about it.
+        state.is_heuristic = finding.is_heuristic
         if state.status == "ignored":
             continue
         if state.status == "fixed":
             state.status = "regressed"
             state.fixed_at = None
+            state.regressed_at = now
             delta.regressed.append(fingerprint)
         else:
             state.status = "open"
@@ -727,3 +734,231 @@ def reseal_oauth_token(
     row.updated_at = now or _now()
     session.flush()
     return row
+
+
+# ---------------------------------------------------------------------------
+# Scheduling and notifications (spec SS6).
+# ---------------------------------------------------------------------------
+
+
+def claim_due_sites(
+    session: Session,
+    *,
+    now: datetime | None = None,
+    limit: int = 20,
+) -> list[Site]:
+    """Lock and return the sites that are due, skipping any another worker holds.
+
+    `FOR UPDATE SKIP LOCKED` is the whole concurrency design. Two schedulers
+    running at once - a deploy overlap, a retried cron, a second region - must
+    not both audit the same site and must not both email the same digest.
+    Taking a row lock in the claiming transaction makes that structural
+    instead of relying on there being exactly one worker, which is an
+    assumption that holds right up until it does not.
+
+    SKIP LOCKED rather than NOWAIT because a contended row is somebody else's
+    job, not an error: the second worker should get on with other sites.
+
+    Note the scope. RLS is active on this session, so this returns one org's
+    due sites. A global scheduler therefore iterates orgs - deliberately,
+    because the alternative is a cross-tenant query, and there should not be
+    one of those anywhere in this codebase.
+    """
+    moment = now or _now()
+    return list(
+        session.scalars(
+            select(Site)
+            .where(Site.cadence != "off")
+            .where(Site.next_run_at.is_not(None))
+            .where(Site.next_run_at <= moment)
+            .order_by(Site.next_run_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+
+
+def record_schedule_outcome(
+    session: Session,
+    site: Site,
+    *,
+    next_run_at: datetime | None,
+    succeeded: bool,
+    now: datetime | None = None,
+) -> Site:
+    """Move a site's schedule forward after an attempt.
+
+    Called for failures too, and with the next slot already computed, because
+    a site that errors must still be rescheduled. Leaving `next_run_at` in the
+    past would make the scheduler retry it on every tick, which is how a
+    single broken site turns into a crawl loop against someone's server.
+    """
+    moment = now or _now()
+    site.last_run_at = moment
+    site.next_run_at = next_run_at
+    site.consecutive_failures = 0 if succeeded else (site.consecutive_failures or 0) + 1
+    session.flush()
+    return site
+
+
+def findings_changed_since(
+    session: Session, site_id: uuid.UUID, since: datetime
+) -> dict[str, list[FindingState]]:
+    """The week's transitions, derived from timestamps rather than a journal.
+
+    No separate change log: `finding_state` already carries first_seen_at,
+    fixed_at and regressed_at, and deriving the digest from those means the
+    email can never disagree with the current state of the site. A journal
+    would be a second source of truth about the same thing.
+
+    `ignored` rows are left out entirely. A tenant who dismissed a finding has
+    made a judgement, and re-raising it in an email would train them to ignore
+    the email too.
+    """
+    rows = list(
+        session.scalars(
+            select(FindingState).where(FindingState.site_id == site_id)
+        ).all()
+    )
+    buckets: dict[str, list[FindingState]] = {
+        "new": [],
+        "regressed": [],
+        "fixed": [],
+        "still_open": [],
+    }
+    for row in rows:
+        if row.status == "ignored":
+            continue
+        if row.status == "fixed":
+            if row.fixed_at is not None and row.fixed_at >= since:
+                buckets["fixed"].append(row)
+            continue
+        if row.status == "regressed" and row.regressed_at is not None and row.regressed_at >= since:
+            buckets["regressed"].append(row)
+        elif row.first_seen_at >= since:
+            buckets["new"].append(row)
+        else:
+            buckets["still_open"].append(row)
+    return buckets
+
+
+def last_run(session: Session, site_id: uuid.UUID) -> Run | None:
+    return session.scalars(
+        select(Run)
+        .where(Run.site_id == site_id)
+        .order_by(Run.started_at.desc())
+        .limit(1)
+    ).first()
+
+
+def runs_since(session: Session, site_id: uuid.UUID, since: datetime) -> list[Run]:
+    return list(
+        session.scalars(
+            select(Run)
+            .where(Run.site_id == site_id)
+            .where(Run.started_at >= since)
+            .order_by(Run.started_at)
+        ).all()
+    )
+
+
+def claim_notification(
+    session: Session,
+    *,
+    org_id: uuid.UUID,
+    kind: str,
+    dedupe_key: str,
+    recipient: str,
+    subject: str,
+    site_id: uuid.UUID | None = None,
+    payload: dict | None = None,
+) -> Notification | None:
+    """Reserve the right to send one message, or return None if already taken.
+
+    Written before the send, not after. The unique constraint on
+    (org_id, dedupe_key) is what makes delivery at-most-once: a retried tick, a
+    crashed worker or a second scheduler hits the constraint and gets None.
+    Recording afterwards would make a crash between send and insert into a
+    duplicate email, which is the failure that actually costs trust.
+
+    A savepoint wraps the insert so the unique violation does not poison the
+    surrounding transaction - the caller is usually mid-way through a run and
+    has other work to commit.
+    """
+    try:
+        with session.begin_nested():
+            row = Notification(
+                org_id=org_id,
+                site_id=site_id,
+                kind=kind,
+                dedupe_key=dedupe_key,
+                recipient=recipient,
+                subject=subject,
+                payload=payload,
+                status="pending",
+            )
+            session.add(row)
+            session.flush()
+    except IntegrityError:
+        return None
+    return row
+
+
+def mark_notification_sent(
+    session: Session,
+    row: Notification,
+    *,
+    provider_message_id: str | None = None,
+    now: datetime | None = None,
+) -> Notification:
+    row.status = "sent"
+    row.provider_message_id = provider_message_id
+    row.sent_at = now or _now()
+    row.error = None
+    session.flush()
+    return row
+
+
+def mark_notification_failed(
+    session: Session, row: Notification, error: str
+) -> Notification:
+    """Record a send failure, leaving the row in place.
+
+    The row stays so the dedupe key stays taken. A failed digest is not worth
+    retrying into a customer's inbox days later, and the next cycle has a new
+    key; what matters is that the failure is visible rather than silent.
+    """
+    row.status = "failed"
+    row.error = error[:2000]
+    session.flush()
+    return row
+
+
+def mark_notification_suppressed(
+    session: Session, row: Notification, reason: str
+) -> Notification:
+    row.status = "suppressed"
+    row.error = reason[:2000]
+    session.flush()
+    return row
+
+
+def notifications_for(
+    session: Session, *, kind: str | None = None, limit: int = 50
+) -> list[Notification]:
+    query = select(Notification).order_by(Notification.created_at.desc()).limit(limit)
+    if kind is not None:
+        query = query.where(Notification.kind == kind)
+    return list(session.scalars(query).all())
+
+
+def org_notification_recipients(session: Session) -> list[str]:
+    """Who gets this org's mail. Every user, for now.
+
+    Per-user preferences are a later concern; what matters here is that the
+    list comes from the database under RLS rather than from a caller, so there
+    is no path by which one tenant's digest is addressed to another's user.
+    """
+    from app.models import User
+
+    return list(session.scalars(select(User.email).order_by(User.email)).all())

@@ -90,6 +90,25 @@ class Site(Base):
     # Why the last check failed, shown to the owner. Cleared on success.
     verification_error: Mapped[Optional[str]] = mapped_column(Text)
     vertical: Mapped[str] = mapped_column(Text, nullable=False, default="finance_in")
+    # off | daily | weekly. `off` is a real choice, not an absence: a customer
+    # who turned scheduling off should not have it silently resume because a
+    # default changed.
+    cadence: Mapped[str] = mapped_column(Text, nullable=False, default="weekly")
+    # Monday is 0, matching `datetime.weekday()`. Only read for weekly.
+    run_weekday: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # The hour (UTC) to run at, so a thousand sites do not all wake at midnight.
+    run_hour: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    pages_budget: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
+    # When this site is next due. Authoritative: the scheduler reads and writes
+    # only this, so cadence changes take effect through one recomputation
+    # rather than being re-derived on every tick from a clock and a weekday.
+    next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    # Consecutive scheduled failures. Backs off rather than hammering a site
+    # that is down, and is the signal for telling the owner something is wrong.
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -179,6 +198,12 @@ class FindingState(Base):
     url: Mapped[str] = mapped_column(Text, nullable=False)
     severity: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="open")
+    # Carried from the finding so a digest can label a hedge as a hedge. It is
+    # a property of the check and therefore stable per fingerprint; without it
+    # here, an email would flatten "this is a display heuristic, not a ranking
+    # rule" into "problem", which launders a disclaimer that exists for a
+    # reason.
+    is_heuristic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -186,6 +211,11 @@ class FindingState(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     fixed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    # When a fixed finding came back. Needed because `fixed_at` is cleared on
+    # regression, which would otherwise leave a weekly digest unable to say
+    # "this came back on Tuesday" - and a regression is the single most
+    # report-worthy transition there is.
+    regressed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     ignored_by: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
     )
@@ -255,6 +285,52 @@ class UrlPattern(Base):
     def is_extrapolated(self) -> bool:
         return self.urls_audited < self.urls_seen
 
+
+
+
+class Notification(Base):
+    """One email we have decided to send, and whether it went (spec SS6).
+
+    A row per message, written before the send and updated after, so delivery
+    is idempotent: the unique `dedupe_key` is what stops a retried tick, a
+    crashed worker or two schedulers emailing a customer twice. Getting a
+    weekly digest twice is the kind of bug that loses trust faster than
+    sending none at all.
+
+    `status` is pending | sent | failed | suppressed. `suppressed` is for a
+    message we decided against after creating the row - an empty digest, say -
+    and it is recorded rather than deleted so "why did I not get one?" has an
+    answer.
+    """
+
+    __tablename__ = "notifications"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    site_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sites.id", ondelete="SET NULL")
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    # Scoped per org by the constraint below, so two tenants' identical keys
+    # (same week, same kind) do not collide.
+    dedupe_key: Mapped[str] = mapped_column(Text, nullable=False)
+    recipient: Mapped[str] = mapped_column(Text, nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="pending")
+    provider_message_id: Mapped[Optional[str]] = mapped_column(Text)
+    error: Mapped[Optional[str]] = mapped_column(Text)
+    # What the digest said, kept so a support question can be answered without
+    # re-running an audit whose findings have since changed.
+    payload: Mapped[Optional[dict]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("org_id", "dedupe_key", name="uq_notifications_org_dedupe"),
+        Index("ix_notifications_org_time", "org_id", "created_at"),
+    )
 
 
 class OAuthToken(Base):
@@ -376,6 +452,7 @@ TENANT_TABLES = (
     "usage_events",
     "oauth_tokens",
     "oauth_states",
+    "notifications",
 )
 
 # How each table's rows are tied to an org, for the RLS policies and for the
@@ -391,4 +468,5 @@ TENANT_KEY = {
     "usage_events": "org_id",
     "oauth_tokens": "org_id",
     "oauth_states": "org_id",
+    "notifications": "org_id",
 }

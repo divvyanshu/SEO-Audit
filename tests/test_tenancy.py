@@ -96,6 +96,18 @@ def seeded(two_orgs):
                 verifier=oauth.new_code_verifier(),
                 site_id=site_id,
             )
+            # A queued notification, for the same anti-vacuity reason: the
+            # dedupe key is unique per org, so a leak here would mean one
+            # tenant's email suppressing another's.
+            repository.claim_notification(
+                session,
+                org_id=org_id,
+                site_id=site_id,
+                kind="weekly_digest",
+                dedupe_key=f"digest:{site_id}:2026-W50",
+                recipient=f"owner@{label}.example.in",
+                subject=f"{label}.example.in: 1 new SEO issue",
+            )
     return two_orgs
 
 

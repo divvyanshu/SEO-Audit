@@ -1,10 +1,11 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 5** of the
+SEO agent for Indian financial-content sites. Through **milestone 6** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
-and a Google connection whose credentials are encrypted at rest.
+a Google connection whose credentials are encrypted at rest, and a scheduler
+that audits on a cadence and emails what changed.
 
 ## Status
 
@@ -15,7 +16,7 @@ and a Google connection whose credentials are encrypted at rest.
 | 3. Crawl + URL-pattern clustering + budget | **done** |
 | 4. Ownership verification | **done** |
 | 5. GSC OAuth + encrypted token store | **done** |
-| 6. Scheduler + fingerprint drift + digest | not started |
+| 6. Scheduler + fingerprint drift + digest | **done** |
 | 7. `engine_ext` vertical checks | seam wired, no checks yet |
 | 8. Proposals + approval diff | not started |
 
@@ -30,6 +31,60 @@ On a real run against altstock.in: 63 URLs discovered from one page fetch (the
 sitemap did the work), clustered into 17 shapes, 12 pages audited. The three
 templates — `/company/{slug}` (32 pages), `/insights/{slug}` (10),
 `/sector/{slug}` (7) — are reported once each rather than 49 times.
+
+## The scheduler and the digest
+
+`python -m app.worker` runs one pass and exits. No loop, no thread, no timer:
+whatever calls it on a schedule (cron, a Render cron job, a systemd timer) is
+operational configuration, and a scheduler that owns its own loop is one that
+cannot be tested, cannot be run twice safely, and dies with the web process.
+
+Two overlapping invocations are safe, and that is structural rather than
+hoped-for:
+
+- **Claiming is a row lock.** `claim_due_sites` uses `FOR UPDATE SKIP LOCKED`,
+  so two workers never double-audit a site. A contended row is somebody else's
+  job, not an error.
+- **Sending is a unique constraint.** A notification row is written *before*
+  the send, keyed `(org_id, dedupe_key)`. A retried tick or a crashed worker
+  hits the constraint and gets nothing, so delivery is at-most-once. The
+  provider also gets an `Idempotency-Key`.
+- **Failures back off.** 1h, 4h, 12h, then daily, capped. A site left due is
+  retried on every tick, which is how one broken site turns into a crawl loop
+  against somebody's server.
+
+The worker is the only place in the codebase that iterates orgs. It has to be:
+every tenant query runs under RLS, so "all due sites everywhere" cannot be one
+query by design. Each org gets its own `tenant_session` and its own
+transaction, so one tenant's failure does not discard another's completed
+audits — and a single site that could not be crawled is recorded on the site
+rather than making the cron job look broken.
+
+The digest is a diff, not a status dump. "You have 412 open findings" is not
+news; "three things broke this week, one on a template covering 1,240 pages"
+is. It is derived from `finding_state` timestamps rather than a change
+journal, so the email can never disagree with the app, and **nothing is sent
+when nothing changed** — an email every week regardless is an email nobody
+opens by week five.
+
+The honesty rules survive into the prose: an inferred count reads "likely
+affects ~1,240 pages (4 checked)", an incomplete inventory says "at least",
+and a finding the engine disclaims as a display heuristic keeps its
+`[heuristic]` label. A re-verification that fails pauses the site and says so
+by email, because silence read as a clean bill of health is the worst possible
+misreading.
+
+### Environment
+
+```
+RESEND_API_KEY=re_...
+EMAIL_FROM=SEO Agent <seo@yourdomain>
+EMAIL_REPLY_TO=help@yourdomain        # optional
+```
+
+No key is a normal state, not a failure: `EmailNotConfigured` is a distinct
+outcome, the notification is recorded as `suppressed`, and the scheduled run
+still succeeds. `/health` reports whether email is configured.
 
 ## The Google connection
 
@@ -129,6 +184,10 @@ app/
   oauth.py          Google OAuth with PKCE; an endpoint allowlist, not url_safety
   gsc.py            Search Console: who owns what, and what gets impressions
   runner.py         verify, connect, authorise-then-crawl-then-persist
+  scheduler.py      cadence arithmetic, one tick, backoff; the clock is an argument
+  digest.py         what changed this week, as text and HTML from one payload
+  email.py          Resend; an endpoint allowlist, not url_safety
+  worker.py         `python -m app.worker` — one pass over every tenant
   models.py         SQLAlchemy models, tenant-scoped
   db.py             tenant_session — the only sanctioned way to read tenant data
   repository.py     persisting runs, findings and the fingerprint state machine
@@ -177,10 +236,11 @@ else. We fetch URLs strangers supply, from inside our own network; that module
 is the only thing standing between this service and being an SSRF proxy.
 `audit_url` always passes `public_only=True`.
 
-The two exceptions are `app/oauth.py` and `app/gsc.py`, and they are exceptions
+The three exceptions are `app/oauth.py`, `app/gsc.py` and `app/email.py`, and
+they are exceptions
 because the invariant's purpose is "no attacker-chosen URL is ever fetched".
-Those modules talk to frozen module constants naming Google's endpoints, over
-POST, which the vendored fetcher cannot do. To stop that quietly becoming a
+Those modules talk to frozen module constants naming Google's and Resend's
+endpoints, over POST, which the vendored fetcher cannot do. To stop that quietly becoming a
 general request path, each asserts its URL against an allowlist on the single
 way out - tested, including the metadata-service case.
 
@@ -206,6 +266,11 @@ the real function.
 **URL patterns are a reporting layer, never an identity.** Cluster membership
 changes as a site grows, so fingerprints stay per-URL. Hanging identity off a
 cluster would reset every finding's history the first time a new page shipped.
+
+**Delivery is claimed before it is attempted.** The notification row is
+written first, so a crash between sending and recording cannot produce a second
+email. A failed send marks the row and leaves the audit committed: the findings
+are the valuable part and they are already written.
 
 **Observed is not inferred.** A pattern stores how many URLs it covers *and* how
 many were actually fetched. "Affects 1,240 pages" extrapolates from the handful

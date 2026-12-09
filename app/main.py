@@ -32,6 +32,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
+from app import email as email_module
 from app import oauth, repository, runner
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
@@ -102,6 +103,7 @@ def health() -> dict[str, Any]:
         "ext_checks": engine_ext.registered_check_count(),
         "unverified_audit_enabled": unverified_audit_allowed(),
         "google_oauth_configured": oauth.is_configured(),
+        "email_configured": email_module.is_configured(),
     }
 
 
