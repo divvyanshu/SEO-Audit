@@ -112,7 +112,13 @@ def run_site_audit(
         priority=priority,
     )
     return repository.persist_site_audit(
-        session, site_id=site_id, site_audit=site_audit, trigger=trigger
+        session,
+        site_id=site_id,
+        site_audit=site_audit,
+        trigger=trigger,
+        # The same clock the scheduler used, so this run's findings land inside
+        # the window the digest will ask about.
+        now=now,
     )
 
 

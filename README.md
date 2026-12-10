@@ -1,11 +1,12 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 6** of the
+SEO agent for Indian financial-content sites. Through **milestone 7** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
-a Google connection whose credentials are encrypted at rest, and a scheduler
-that audits on a cadence and emails what changed.
+a Google connection whose credentials are encrypted at rest, a scheduler that
+audits on a cadence and emails what changed, and nine checks of our own that a
+general SEO tool does not have.
 
 ## Status
 
@@ -17,7 +18,7 @@ that audits on a cadence and emails what changed.
 | 4. Ownership verification | **done** |
 | 5. GSC OAuth + encrypted token store | **done** |
 | 6. Scheduler + fingerprint drift + digest | **done** |
-| 7. `engine_ext` vertical checks | seam wired, no checks yet |
+| 7. `engine_ext` vertical checks | **done** (9 checks) |
 | 8. Proposals + approval diff | not started |
 
 There is still no caller authentication, so **do not expose this.** The
@@ -31,6 +32,63 @@ On a real run against altstock.in: 63 URLs discovered from one page fetch (the
 sitemap did the work), clustered into 17 shapes, 12 pages audited. The three
 templates — `/company/{slug}` (32 pages), `/insights/{slug}` (10),
 `/sector/{slug}` (7) — are reported once each rather than 49 times.
+
+## The vertical checks
+
+Nine checks in `engine_ext/`, each gated on page kind, in three groups.
+
+**Compliance-adjacent flags** — disclosure, promissory language, SEBI
+registration, the mutual-fund risk statement:
+
+| Check | Fires when |
+|---|---|
+| `fin-promissory-return-language` | the page promises an outcome ("guaranteed returns", "risk-free return") |
+| `fin-advice-without-disclaimer` | recommendation-shaped content with no disclaimer anywhere, footer included |
+| `fin-advisory-registration-not-stated` | recommendation-shaped content with no SEBI registration number or capacity |
+| `fin-mutual-fund-risk-statement-missing` | fund content with no market-risk statement and no scheme-document reference |
+
+Every one of these is **a flag for human review and nothing more.** No message
+says a page is compliant, non-compliant, or violates anything, because this
+tool cannot know: that depends on who published the page and what they are
+registered as. A customer who reads "SEBI-compliant" off a dashboard and stops
+asking their lawyer has been harmed by the product, so the rule is enforced by
+a test that reads every message these checks can emit and fails on
+"compliant", "violates", "illegal", "penalty" and their neighbours.
+
+The corollary is that these checks are allowed to be over-sensitive. A page
+warning readers *against* schemes that promise guaranteed returns matches, and
+the message says so. A false positive dismissed in five seconds is the right
+trade against missing the real one.
+
+**Trust signals** — `fin-no-author-attribution`, `fin-no-content-date`,
+`fin-content-date-stale`. Finance is the canonical YMYL category and an
+unsigned, undated page about where to put money is one both readers and search
+engines discount. Google publishes no byline rule, so these say in their own
+prose that they are heuristics.
+
+**Data honesty** — `fin-quote-without-as-of-timestamp`,
+`fin-instrument-without-structured-data`. The house rule turned outward: a page
+showing a price should say when the price is from, and a page about one
+instrument should identify it to a machine. The structured-data message states
+that Google publishes no rich result for share prices, because claiming one
+would be a lie that a customer could check.
+
+Two mechanics matter more than the check list:
+
+- **Gating.** A contact page is not asked for a byline and a quote page is not
+  asked for a publication date. A check that fires on every page of a site is
+  noise that teaches people to close the report.
+- **Evidence is the matched term, never the sentence.** Evidence feeds the
+  fingerprint, so a sentence would mean the finding changes identity every time
+  a copywriter touches the paragraph, and the digest would report a fix and a
+  regression that never happened. Term matching is whole-word and
+  plural-tolerant for the same reason: "guaranteed return" and "guaranteed
+  returns" are one finding, not two.
+
+Our checks also state `is_heuristic` outright instead of having it derived from
+their prose. That derivation exists because the vendored engine exposes no
+flag; a check of our own knows its own status, and a compliance flag hedges in
+different words ("not a legal determination") than a ranking heuristic does.
 
 ## The scheduler and the digest
 
@@ -172,7 +230,10 @@ times for an unverified site, which is the property that actually matters.
 
 ```
 engine/       vendored from claude-seo (MIT) — DO NOT EDIT, see engine/README.md
-engine_ext/   our own checks — the vertical moat; registry wired, empty
+engine_ext/   our own checks — the vertical moat
+  __init__.py       the registry, severity vocabulary and normalisation
+  pagemodel.py      one parse per page: visible text, JSON-LD, dates, page kind
+  india_finance.py  the nine checks, with their vocabularies as reviewable data
 app/
   engine_loader.py  the only module allowed to import vendored names
   findings.py       fingerprinting, severity mapping, heuristic flag
@@ -252,6 +313,18 @@ shows it will not open.
 
 **Check ids are permanent.** Fingerprints are built from them, so renaming a
 check orphans its history and breaks drift detection.
+
+**A compliance-adjacent check is a flag, never a verdict.** Nothing in
+`engine_ext/` may tell a customer that a page is compliant or that it breaks a
+rule. The messages name the pattern they matched and say who has to decide,
+and a test asserts it over every message every such check can produce.
+
+**One clock per pass.** `persist_site_audit` and `reconcile_state` take `now`
+rather than reading the wall clock, because the digest derives its window from
+the scheduler's clock and then asks which findings were first seen inside it.
+Two clocks mean a run can write findings that fall outside the window of the
+run that found them: one week reports nothing, the next reports everything as
+new.
 
 **Tenant data is read through `tenant_session` only.** No function in
 `repository.py` takes an `org_id` to filter by — the database does that, via

@@ -80,6 +80,7 @@ def start_run(
     kind: str = "page",
     trigger: str = "user",
     pages_budget: int = 1,
+    now: datetime | None = None,
 ) -> Run:
     site = get_site(session, site_id)
     if site is None:
@@ -96,7 +97,7 @@ def start_run(
         trigger=trigger,
         status="running",
         pages_budget=pages_budget,
-        started_at=_now(),
+        started_at=now or _now(),
     )
     session.add(run)
     session.flush()
@@ -139,7 +140,7 @@ def record_findings(
     session.flush()
 
 
-def reconcile_state(session: Session, run: Run) -> RunDelta:
+def reconcile_state(session: Session, run: Run, *, now: datetime | None = None) -> RunDelta:
     """Diff this run's fingerprints against the site's known state.
 
     Transitions:
@@ -149,11 +150,19 @@ def reconcile_state(session: Session, run: Run) -> RunDelta:
       fixed, seen again        -> regressed  (regressed)
       ignored                  -> ignored    (left alone; last_seen updated)
 
+    `now` is an argument, not a reading of the wall clock, because the weekly
+    digest derives its window from the scheduler's clock and then asks which
+    findings were first seen inside it. A run that stamps its own timestamps
+    from `datetime.now()` while the digest window comes from an injected `now`
+    can write findings that fall outside the window of the very run that found
+    them - so a week reports nothing, and the week after reports everything as
+    new. One clock per pass, passed down.
+
     `ignored` deliberately survives both directions. A tenant who dismissed a
     finding has made a judgement, and silently reopening it on the next run
     would train them to ignore the whole report.
     """
-    now = _now()
+    moment = now or _now()
     delta = RunDelta(run_id=run.id)
 
     seen: dict[str, Finding] = {}
@@ -184,14 +193,14 @@ def reconcile_state(session: Session, run: Run) -> RunDelta:
                     severity=finding.severity,
                     is_heuristic=finding.is_heuristic,
                     status="open",
-                    first_seen_at=now,
-                    last_seen_at=now,
+                    first_seen_at=moment,
+                    last_seen_at=moment,
                 )
             )
             delta.new.append(fingerprint)
             continue
 
-        state.last_seen_at = now
+        state.last_seen_at = moment
         state.severity = finding.severity
         # Refreshed with severity: a vendor upgrade that promotes a heuristic
         # to a real rule should stop the email hedging about it.
@@ -201,7 +210,7 @@ def reconcile_state(session: Session, run: Run) -> RunDelta:
         if state.status == "fixed":
             state.status = "regressed"
             state.fixed_at = None
-            state.regressed_at = now
+            state.regressed_at = moment
             delta.regressed.append(fingerprint)
         else:
             state.status = "open"
@@ -211,17 +220,19 @@ def reconcile_state(session: Session, run: Run) -> RunDelta:
         if fingerprint in seen or state.status in {"fixed", "ignored"}:
             continue
         state.status = "fixed"
-        state.fixed_at = now
+        state.fixed_at = moment
         delta.fixed.append(fingerprint)
 
     session.flush()
     return delta
 
 
-def finish_run(session: Session, run: Run, *, error: str | None = None) -> Run:
+def finish_run(
+    session: Session, run: Run, *, error: str | None = None, now: datetime | None = None
+) -> Run:
     run.status = "failed" if error else "done"
     run.error = error
-    run.finished_at = _now()
+    run.finished_at = now or _now()
     session.flush()
     return run
 
@@ -233,12 +244,13 @@ def persist_audit(
     result: AuditResult,
     kind: str = "page",
     trigger: str = "user",
+    now: datetime | None = None,
 ) -> RunDelta:
     """Start a run, record one page, reconcile, finish. One transaction."""
-    run = start_run(session, site_id=site_id, kind=kind, trigger=trigger)
+    run = start_run(session, site_id=site_id, kind=kind, trigger=trigger, now=now)
     record_findings(session, run, result)
-    delta = reconcile_state(session, run)
-    finish_run(session, run)
+    delta = reconcile_state(session, run, now=now)
+    finish_run(session, run, now=now)
     return delta
 
 
@@ -287,6 +299,7 @@ def persist_site_audit(
     site_id: uuid.UUID,
     site_audit,
     trigger: str = "user",
+    now: datetime | None = None,
 ) -> RunDelta:
     """Persist a whole-site run: patterns, findings, state reconciliation.
 
@@ -306,6 +319,7 @@ def persist_site_audit(
         kind="site",
         trigger=trigger,
         pages_budget=site_audit.plan.budget,
+        now=now,
     )
     record_patterns(session, run, site_audit)
 
@@ -314,7 +328,7 @@ def persist_site_audit(
             continue
         record_findings(session, run, outcome.result, url_pattern=outcome.pattern)
 
-    delta = reconcile_state(session, run)
+    delta = reconcile_state(session, run, now=now)
 
     failures = site_audit.failures
     if failures and not site_audit.results:
@@ -322,6 +336,7 @@ def persist_site_audit(
             session,
             run,
             error=f"every audited page failed ({len(failures)} of {len(failures)})",
+            now=now,
         )
         return delta
 
@@ -331,7 +346,7 @@ def persist_site_audit(
             f"{len(failures)} of {len(site_audit.outcomes)} audited page(s) failed: "
             + "; ".join(f"{o.url} ({o.error})" for o in failures[:5])
         )
-    finish_run(session, run)
+    finish_run(session, run, now=now)
     if note:
         # Kept on the completed run: the digest has to be able to say the run
         # was partial, and "done with notes" is the truth here.

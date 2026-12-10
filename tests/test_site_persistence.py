@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 import fake_site
 import pytest
 from sqlalchemy import select
 
 from app import crawl, repository
 from app.db import tenant_session
-from app.models import Finding as FindingRow, Run, UrlPattern
+from app.models import Finding as FindingRow, FindingState, Run, UrlPattern
 
 
 def _audit(origin: str, *, budget: int = 8, tickers=None, complete: bool = True):
@@ -249,3 +251,64 @@ def _without_check(result, check_id: str):
     return replace(
         result, findings=[f for f in result.findings if f.check_id != check_id]
     )
+
+
+class TestTheClockIsAnArgument:
+    """A run's timestamps come from the caller's clock, not the wall clock.
+
+    The digest derives its window from the scheduler's clock and then asks
+    which findings were first seen inside it. If persistence stamped
+    `datetime.now()` instead, a run could write findings that fall outside the
+    window of the very run that found them: one week reports nothing and the
+    next reports everything as new. That failure is invisible until the two
+    clocks drift apart, so it is pinned here.
+    """
+
+    MOMENT = dt.datetime(2026, 6, 1, 3, 0, tzinfo=dt.timezone.utc)
+
+    def test_the_run_is_stamped_with_the_given_clock(self, org):
+        audit = _audit("https://a.example.in", budget=6)
+        with tenant_session(org["org_id"]) as session:
+            repository.persist_site_audit(
+                session, site_id=org["site_id"], site_audit=audit, now=self.MOMENT
+            )
+            run = session.scalars(select(Run)).one()
+            assert run.started_at.replace(tzinfo=dt.timezone.utc) == self.MOMENT
+            assert run.finished_at.replace(tzinfo=dt.timezone.utc) == self.MOMENT
+
+    def test_finding_state_is_stamped_with_the_given_clock(self, org):
+        audit = _audit("https://a.example.in", budget=6)
+        with tenant_session(org["org_id"]) as session:
+            repository.persist_site_audit(
+                session, site_id=org["site_id"], site_audit=audit, now=self.MOMENT
+            )
+            states = session.scalars(select(FindingState)).all()
+            assert states
+            for state in states:
+                assert state.first_seen_at.replace(tzinfo=dt.timezone.utc) == self.MOMENT
+                assert state.last_seen_at.replace(tzinfo=dt.timezone.utc) == self.MOMENT
+
+    def test_a_later_run_moves_last_seen_but_not_first_seen(self, org):
+        audit = _audit("https://a.example.in", budget=6)
+        later = self.MOMENT + dt.timedelta(days=7)
+        with tenant_session(org["org_id"]) as session:
+            repository.persist_site_audit(
+                session, site_id=org["site_id"], site_audit=audit, now=self.MOMENT
+            )
+            repository.persist_site_audit(
+                session, site_id=org["site_id"], site_audit=audit, now=later
+            )
+            state = session.scalars(select(FindingState)).first()
+        assert state.first_seen_at.replace(tzinfo=dt.timezone.utc) == self.MOMENT
+        assert state.last_seen_at.replace(tzinfo=dt.timezone.utc) == later
+
+    def test_the_wall_clock_is_still_the_default(self, org):
+        """Nothing is forced to pass a clock; the API handler does not have one."""
+        before = dt.datetime.now(dt.timezone.utc)
+        audit = _audit("https://a.example.in", budget=6)
+        with tenant_session(org["org_id"]) as session:
+            repository.persist_site_audit(
+                session, site_id=org["site_id"], site_audit=audit
+            )
+            run = session.scalars(select(Run)).one()
+        assert run.started_at.replace(tzinfo=dt.timezone.utc) >= before

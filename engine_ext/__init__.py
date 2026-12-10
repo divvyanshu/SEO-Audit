@@ -1,16 +1,19 @@
 """Our own checks — the vertical moat (build spec §8).
 
-Empty of checks at milestone 1 on purpose. The seam exists now so that the
-Indian-finance checks are a registration in this file rather than a special
-case threaded through the audit pipeline later.
+The registry and the normalisation live here; the checks themselves live in
+`india_finance.py` and are registered at the bottom of this file, so adding a
+vertical check never means touching the audit pipeline.
 
 Conventions, inherited deliberately from the vendored engine:
 
 * A check id is a lowercase hyphenated slug, stable forever once shipped —
   fingerprints are built from it, so renaming one orphans history.
 * ``message`` explains the problem and, where the basis is a heuristic rather
-  than published search-engine guidance, says so in the prose. The audit layer
-  derives ``is_heuristic`` from that text, so the disclaimer is not optional.
+  than published search-engine guidance, says so in the prose. For vendored
+  findings the flag is *derived* from that text, because upstream exposes no
+  flag; our own checks state it outright with ``is_heuristic``, since a check
+  knows its own epistemic status and a compliance-adjacent flag hedges in
+  different words ("not a legal determination") than a ranking heuristic does.
 * A compliance-adjacent check (SEBI disclosure and friends) is a FLAG FOR
   HUMAN REVIEW, never a legal conclusion. Its message must not assert that
   anything is compliant or non-compliant. See spec §8's framing requirement.
@@ -23,6 +26,9 @@ from typing import Any, Callable, Protocol
 from app.findings import Finding, fingerprint, is_heuristic
 
 SOURCE = "engine_ext"
+
+# Our vocabulary, lowercase. `findings.normalise` maps the engine's onto it.
+SEVERITIES = frozenset({"critical", "high", "medium", "low", "info"})
 
 
 class RawFinding(Protocol):
@@ -56,7 +62,7 @@ def run_extra_checks(*, html: str, url: str, facts: dict[str, Any]) -> list[Find
     than silent.
     """
     out: list[Finding] = []
-    for check in _REGISTRY:
+    for check in tuple(_REGISTRY):
         try:
             raw_findings = check(html=html, url=url, facts=facts)
         except Exception as exc:  # noqa: BLE001 - deliberately broad, see docstring
@@ -79,15 +85,24 @@ def run_extra_checks(*, html: str, url: str, facts: dict[str, Any]) -> list[Find
             continue
         for raw in raw_findings or []:
             message = raw.get("message", "")
+            declared = raw.get("is_heuristic")
+            # An unknown severity becomes "info" rather than being guessed at,
+            # for the same reason `findings.normalise` does it: a typo must not
+            # silently promote a finding to critical.
+            severity = raw.get("severity", "info")
+            if severity not in SEVERITIES:
+                severity = "info"
             out.append(
                 Finding(
                     check_id=raw["id"],
-                    severity=raw.get("severity", "info"),
+                    severity=severity,
                     message=message,
                     url=url,
                     evidence=raw.get("evidence"),
                     count=raw.get("count"),
-                    is_heuristic=is_heuristic(message),
+                    is_heuristic=(
+                        bool(declared) if declared is not None else is_heuristic(message)
+                    ),
                     source=SOURCE,
                     fingerprint=fingerprint(raw["id"], url, raw.get("evidence")),
                 )
@@ -97,3 +112,16 @@ def run_extra_checks(*, html: str, url: str, facts: dict[str, Any]) -> list[Find
 
 def registered_check_count() -> int:
     return len(_REGISTRY)
+
+
+def registered_check_names() -> tuple[str, ...]:
+    return tuple(getattr(check, "__name__", "unknown") for check in _REGISTRY)
+
+
+# The registration. Imported last so `register` exists, and done here rather
+# than with a decorator inside `india_finance` so that one file lists
+# everything this product checks beyond the vendored engine.
+from engine_ext import india_finance as _india_finance  # noqa: E402
+
+for _check in _india_finance.CHECKS:
+    register(_check)
