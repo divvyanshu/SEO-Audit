@@ -190,12 +190,22 @@ class PageView:
     def is_quote_page(self) -> bool:
         """A page about one instrument: a stock, a fund, an index."""
         path = self.path.lower()
+        # Paths are matched as substrings because a path is not prose: a
+        # segment either appears or it does not.
         if any(hint in path for hint in _QUOTE_PATH_HINTS):
             return True
+        # Title and body hints go through `matches`, which is whole-word and
+        # plural-tolerant, for the reason the rest of this module does. A
+        # substring test reads "market capitalisation" as "market cap" and
+        # classifies an analysis piece as a quote page - which then exempts it
+        # from the byline and date checks and asks it for instrument
+        # structured data it has no instrument for. An unsigned, undated page
+        # about where to put money is the exact case the trust-signal checks
+        # exist for, so misclassifying one is worse than missing a quote page.
         title = self.title.lower()
-        if any(hint in title for hint in _QUOTE_TITLE_HINTS):
+        if any(matches(title, hint) for hint in _QUOTE_TITLE_HINTS):
             return True
-        return any(hint in self.text for hint in _QUOTE_BODY_HINTS)
+        return any(matches(self.text, hint) for hint in _QUOTE_BODY_HINTS)
 
     @property
     def is_editorial(self) -> bool:

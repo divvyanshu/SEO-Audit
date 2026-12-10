@@ -612,6 +612,40 @@ class TestPageKind:
         view = page_view(_page("<p>" + PARAGRAPH + "</p>"), "https://a.in/t")
         assert view.is_editorial
 
+    @pytest.mark.parametrize(
+        "sentence",
+        [
+            "Dispersion across market capitalisations stayed wide.",
+            "The market capitalisation of the index rose.",
+        ],
+    )
+    def test_a_longer_word_is_not_a_body_hint(self, sentence):
+        """"market capitalisation" is not "market cap".
+
+        Found by auditing a second site whose prose discussed market
+        capitalisation: the substring test classified an analysis piece as a
+        quote page, which exempted it from the byline and date checks and asked
+        it for structured data about an instrument it does not have. An
+        unsigned, undated page about where to put money is precisely the case
+        the trust-signal checks exist for, so this misreading was worse than
+        missing a quote page would be.
+        """
+        view = page_view(_page(f"<article><p>{sentence} {PARAGRAPH}</p></article>"), "https://a.in/insights/note")
+        assert not view.is_quote_page
+        assert view.is_editorial
+
+    def test_a_body_hint_still_matches_its_plural(self):
+        view = page_view(_page("<p>Both market caps moved.</p>"), "https://a.in/t")
+        assert view.is_quote_page
+
+    def test_a_title_hint_is_a_whole_word(self):
+        """"quote" in the title hints must not match "quoted"."""
+        view = page_view(
+            _page("<article><p>" + PARAGRAPH + "</p></article>", title="Quoted in the press"),
+            "https://a.in/press",
+        )
+        assert not view.is_quote_page
+
     def test_a_page_is_never_both(self):
         """Gates would overlap and a quote page would be asked for a byline."""
         view = page_view(

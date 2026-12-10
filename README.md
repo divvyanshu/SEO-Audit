@@ -1,6 +1,6 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 9** of the
+SEO agent for Indian financial-content sites. Through **milestone 10** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
@@ -8,7 +8,8 @@ a Google connection whose credentials are encrypted at rest, a scheduler that
 audits on a cadence and emails what changed, nine checks of our own that a
 general SEO tool does not have, and concrete fix proposals that a human
 approves one diff at a time, and per-org metering with plan caps that refuse a
-run before it touches anybody's server.
+run before it touches anybody's server, and a provisioning command that adds a
+customer without adding code.
 
 ## Status
 
@@ -23,6 +24,7 @@ run before it touches anybody's server.
 | 7. `engine_ext` vertical checks | **done** (9 checks) |
 | 8. Proposals + approval diff | **done** (15 generators, 9 refusals) |
 | 9. Metering + caps + billing | **done** (4 plans, 6 metered kinds, no payment credential) |
+| 10. Second tenant, zero code changes | **done** (one command; a test proves no module names a tenant) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -195,6 +197,71 @@ codebase contains a price. A hard cap and a per-page overage differ by one
 field. The free tier is a cap of a hundred pages, not a special case - which
 is the same reason Altstock is tenant one rather than a branch.
 
+## Adding a tenant
+
+`python -m app.provisioning --name "..." --owner someone@example.in --plan
+starter --site https://example.in` creates the org, its owner, and its sites,
+and prints what the customer has to publish. `--list` shows every tenant with
+its plan, its usage this period, and which sites are still unverified.
+
+Writing this closed the gap it was meant to find. Until milestone 10 there was
+no sanctioned way to create a tenant at all: orgs existed because test
+fixtures hand-built them, which means tenant one was provisioned by hand and
+tenant two would have been too - and "a second customer costs no code" is not
+a property you can demonstrate with a procedure that lives in somebody's shell
+history.
+
+Three rules in `app/provisioning.py`:
+
+- **The org and its first user are admin work; everything after is tenant
+  work.** Creating an org is by definition not done on behalf of one, so it
+  goes through `admin_session`. The moment the org exists, provisioning
+  switches to `tenant_session` and adds sites through `repository.add_site`,
+  which means the plan's site cap applies to tenant one exactly as to tenant
+  two. There is no provisioning path around a cap, for the same reason there
+  is no test backdoor into `verification.authorise`.
+- **Nothing is verified.** It mints verification tokens and hands them back.
+  There is no argument that marks a site verified - a test asserts the
+  signature has no such parameter - so a tenant created by the most privileged
+  code in the system is still uncrawlable until its owner proves ownership.
+- **Validation happens before the first write.** A bad address, an unknown
+  plan, a cadence that does not exist, or more sites than the plan allows: all
+  refused with the org row never created. A failure partway through cleans up
+  after itself rather than leaving a tenant with an owner and no sites.
+
+A default per-run page budget is a site's share of the month, never the whole
+of it, so a first weekly run cannot eat the allowance and make the second run's
+refusal look like a broken product.
+
+### What the second tenant found
+
+`tests/fake_fund_site.py` is a mutual-fund site built to be unlike the stock
+site in every way that could have been load-bearing: different URL shapes
+(`/mutual-funds/`, `/insights/`, `/campaign/`), content in `<main>` and
+`<article>` with chrome in `<nav>` and `<footer>`, quote data in a table, no
+sitemap, and more pages than discovery can enumerate. Both tenants go through
+one provisioning command, one verification gate and one worker pass, and a
+test asserts that no file in `app/` or `engine_ext/` contains either tenant's
+name - including the real first customer's, because the day the product knows
+that name is the day the second customer costs code.
+
+It found a real defect on the first run. The page-kind classifier matched its
+body hints as substrings, so prose about **market capitalisation** read as
+"market cap" and an analysis piece was classified as a quote page. The
+consequences were the wrong way round in both directions: the page was exempted
+from the byline and date checks - an unsigned, undated page about where to put
+money being the exact case those checks exist for - and was asked for
+structured data about an instrument it does not have. The classifier now uses
+the module's own whole-word matcher, which is what everything else in it
+already used, and the case is pinned in `tests/test_vertical_checks.py`. No
+existing test had noticed, because every test page came from one site.
+
+One thing deliberately not built: `Site.vertical` is stored and read by
+nothing. Gating the check registry on it would be a seam with one real value,
+so both tenants carry different labels and get the same checks, and a test says
+so out loud rather than leaving the column looking like behaviour it does not
+have.
+
 ## The scheduler and the digest
 
 `python -m app.worker` runs one pass and exits. No loop, no thread, no timer:
@@ -354,6 +421,7 @@ app/
   digest.py         what changed this week, as text and HTML from one payload
   proposals.py      fix generators, the diff, and the refusals — applies nothing
   metering.py       the rate card, cap arithmetic and statements — charges nothing
+  provisioning.py   `python -m app.provisioning` — create a tenant, verify nothing
   email.py          Resend; an endpoint allowlist, not url_safety
   worker.py         `python -m app.worker` — one pass over every tenant
   models.py         SQLAlchemy models, tenant-scoped
@@ -431,6 +499,10 @@ customer's site, and `verified_fixed_at` is set only by the fingerprint
 reconciliation, from an audit that no longer finds the problem. A generator
 may put no word into a customer's page that the page did not already write,
 beyond a short boilerplate list and explicit `{{placeholders}}`.
+
+**No code knows a tenant.** No module in `app/` or `engine_ext/` contains a
+customer's name, origin or id, and none branches on one. Tenant one is a row.
+`Site.vertical` is descriptive and selects nothing.
 
 **Nothing charges anybody.** There is no payment credential and no code path
 that could use one. A statement is derived from stored quantities and can be
