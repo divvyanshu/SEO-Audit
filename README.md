@@ -1,12 +1,13 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 7** of the
+SEO agent for Indian financial-content sites. Through **milestone 8** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
 a Google connection whose credentials are encrypted at rest, a scheduler that
-audits on a cadence and emails what changed, and nine checks of our own that a
-general SEO tool does not have.
+audits on a cadence and emails what changed, nine checks of our own that a
+general SEO tool does not have, and concrete fix proposals that a human
+approves one diff at a time.
 
 ## Status
 
@@ -19,7 +20,7 @@ general SEO tool does not have.
 | 5. GSC OAuth + encrypted token store | **done** |
 | 6. Scheduler + fingerprint drift + digest | **done** |
 | 7. `engine_ext` vertical checks | **done** (9 checks) |
-| 8. Proposals + approval diff | not started |
+| 8. Proposals + approval diff | **done** (15 generators, 9 refusals) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -89,6 +90,60 @@ Our checks also state `is_heuristic` outright instead of having it derived from
 their prose. That derivation exists because the vendored engine exposes no
 flag; a check of our own knows its own status, and a compliance flag hedges in
 different words ("not a legal determination") than a ranking heuristic does.
+
+## The proposals
+
+A finding says what is wrong. A proposal says what to write instead, as a
+unified diff against the element it touches, and waits for somebody to approve
+it. Three rules decide everything in `app/proposals.py`, and each is enforced
+by a test rather than by a comment.
+
+**Nothing in this system applies anything.** There is no write credential for
+a customer's site and no code path that could use one, so there is
+deliberately no `applied_at` for anyone to set by asserting it. A proposal is
+`draft`, `approved`, `rejected` or `superseded`. The only evidence we ever
+have that a change landed is the next audit finding the problem gone, which
+writes `verified_fixed_at` — observed, never claimed. The deliverable is a
+changeset the customer applies through their own review and deploy, which is
+a change their team can see, revert and own.
+
+**A generator may not invent a fact.** Everything in an `after` is text the
+page already wrote, the page's own URL, syntax, a short reviewable boilerplate
+vocabulary, or an explicit `{{placeholder}}` for something only the customer
+knows. So a long title is truncated at a word boundary rather than rewritten,
+a missing description comes from the page's own opening paragraph, and a
+structured-data block leaves the company name and ticker as placeholders. The
+test for this reads every word of every `after` the generators can produce
+against real-shaped pages and fails on any word the page did not write. A tool
+that invents a listed company's legal name, and a customer who pastes it in,
+have between them published a false statement about that company.
+
+**No proposal drafts compliance language.** The four compliance-adjacent
+checks from milestone 7 are flags for human review, and the fix for them is a
+disclosure decision that depends on who published the page and what they are
+registered as. Drafting the disclaimer would convert a flag into exactly the
+verdict those checks are forbidden to assert — worse, a verdict in the
+customer's own voice. Those ids are listed in `DECLINED` with the reason,
+which is shown rather than hidden: "we are not drafting this for you, and here
+is why" beats silence. Alt text is declined for a plainer reason — we fetch
+HTML, not pictures, so anything we wrote would be a guess handed to a
+screen-reader user as a description.
+
+Two mechanics carry the integrity of an approval:
+
+- **An approval is of one diff against one observed page.** `before_hash` is
+  part of the unique key, so once the page changes the old proposal cannot be
+  approved into it: a regenerated proposal is a new row and the undecided old
+  one is superseded. The stored `diff` is frozen at creation and never
+  recomputed, because an export has to show what somebody actually said yes to.
+- **A rejection sticks.** Regenerating against an unchanged page returns the
+  existing row, decision and all. Somebody who said no once should not be
+  asked again every week.
+
+There are no HTTP routes for any of this yet, for the same reason there is no
+"connect" route: an approval is a statement by a named user, there is no login
+to name one, and an endpoint that took a user id on trust would make the
+record a lie rather than a gap.
 
 ## The scheduler and the digest
 
@@ -247,11 +302,12 @@ app/
   runner.py         verify, connect, authorise-then-crawl-then-persist
   scheduler.py      cadence arithmetic, one tick, backoff; the clock is an argument
   digest.py         what changed this week, as text and HTML from one payload
+  proposals.py      fix generators, the diff, and the refusals — applies nothing
   email.py          Resend; an endpoint allowlist, not url_safety
   worker.py         `python -m app.worker` — one pass over every tenant
   models.py         SQLAlchemy models, tenant-scoped
   db.py             tenant_session — the only sanctioned way to read tenant data
-  repository.py     persisting runs, findings and the fingerprint state machine
+  repository.py     persisting runs, findings, proposals and the state machine
   main.py           FastAPI app
 migrations/   Alembic; 0001 is a pre-release baseline that tracks the models
 tests/        ours
@@ -318,6 +374,12 @@ check orphans its history and breaks drift detection.
 `engine_ext/` may tell a customer that a page is compliant or that it breaks a
 rule. The messages name the pattern they matched and say who has to decide,
 and a test asserts it over every message every such check can produce.
+
+**A proposal is a suggestion, not an action.** Nothing in `app/` writes to a
+customer's site, and `verified_fixed_at` is set only by the fingerprint
+reconciliation, from an audit that no longer finds the problem. A generator
+may put no word into a customer's page that the page did not already write,
+beyond a short boilerplate list and explicit `{{placeholders}}`.
 
 **One clock per pass.** `persist_site_audit` and `reconcile_state` take `now`
 rather than reading the wall clock, because the digest derives its window from

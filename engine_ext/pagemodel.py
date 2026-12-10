@@ -90,6 +90,12 @@ _DATE_META_NAMES = (
 
 _WHITESPACE = re.compile(r"\s+")
 
+# Where a lead paragraph is NOT looked for. A cookie notice in a <header> is
+# the first paragraph on plenty of pages and is nobody's summary of anything.
+_CHROME_TAGS = ("nav", "header", "footer", "aside")
+# Short enough to admit a one-line standfirst, long enough to skip "Share:".
+LEAD_MIN_CHARS = 40
+
 
 @lru_cache(maxsize=512)
 def _term(needle: str) -> re.Pattern[str]:
@@ -166,6 +172,11 @@ class PageView:
     title: str
     text: str  # visible text, lowercased, whitespace collapsed
     word_count: int
+    # The first substantial paragraph, in the case the page wrote it. Every
+    # other text field here is lowercased, because every check only matches
+    # against it; this one exists to be quoted back INTO a page by a fix
+    # proposal, and re-capitalising lowercased prose is guessing.
+    lead: str = ""
     jsonld: tuple[dict[str, Any], ...] = ()
     has_article_element: bool = False
     author_signals: tuple[str, ...] = ()
@@ -233,6 +244,23 @@ def _author_signals(soup) -> tuple[str, ...]:
     return tuple(found)
 
 
+def _lead_paragraph(soup) -> str:
+    """The page's own first substantial paragraph, in its original case.
+
+    Taken from `<article>` or `<main>` when either exists, because that is
+    where the page itself says its content begins. Chrome is skipped: the
+    first `<p>` in a document is as often a cookie notice as a summary.
+    """
+    root = soup.find("article") or soup.find("main") or soup.body or soup
+    for node in root.find_all("p"):
+        if node.find_parent(_CHROME_TAGS) is not None:
+            continue
+        text = _WHITESPACE.sub(" ", node.get_text(" ", strip=True))
+        if len(text) >= LEAD_MIN_CHARS:
+            return text
+    return ""
+
+
 def _jsonld_blocks(soup) -> tuple[dict[str, Any], ...]:
     blocks: list[dict[str, Any]] = []
     for node in soup.find_all("script", attrs={"type": re.compile("ld\\+json", re.I)}):
@@ -290,6 +318,7 @@ def _build(html: str, url: str) -> PageView:
         title=title,
         text=text,
         word_count=len([word for word in text.split(" ") if word]),
+        lead=_lead_paragraph(soup),
         jsonld=blocks,
         has_article_element=soup.find("article") is not None,
         author_signals=_author_signals(soup) or _jsonld_author_signals(blocks),
@@ -321,4 +350,23 @@ def page_view(html: str, url: str, facts: Optional[dict[str, Any]] = None) -> Pa
     return view
 
 
-__all__ = ["EDITORIAL_WORD_FLOOR", "PageView", "matches", "page_view"]
+def page_kind(view: PageView) -> str:
+    """One word for what this page is: quote, editorial or other.
+
+    A single word rather than two booleans because it crosses a module
+    boundary into `facts`, and two flags that can disagree ("quote and
+    editorial") would be a shape nobody downstream should have to reason about.
+    """
+    if view.is_quote_page:
+        return "quote"
+    return "editorial" if view.is_editorial else "other"
+
+
+__all__ = [
+    "EDITORIAL_WORD_FLOOR",
+    "LEAD_MIN_CHARS",
+    "PageView",
+    "matches",
+    "page_kind",
+    "page_view",
+]

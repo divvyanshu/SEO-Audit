@@ -333,6 +333,98 @@ class Notification(Base):
     )
 
 
+class Proposal(Base):
+    """One suggested change to one page, and what a human said about it.
+
+    **Nothing in this system applies a proposal.** There is no write
+    credential for a customer's site and no code path that would use one, so
+    there is deliberately no `applied_at` that anybody could set by asserting
+    it. `verified_fixed_at` is the only evidence we ever have that a change
+    landed, and it is written by the fingerprint reconciliation when the
+    finding this proposal answers stops appearing — observed, not claimed.
+
+    `status` is draft | approved | rejected | superseded.
+
+    Two columns carry most of the integrity:
+
+    * `before_hash` is the identity of the page state this diff was generated
+      against, and it is part of the unique key. An approval is an approval of
+      a specific diff against a specific observed page; once the page changes,
+      the old proposal cannot be approved into it, so a regenerated proposal
+      is a new row and the stale one is superseded.
+    * `diff` is frozen at creation and never recomputed. An export has to show
+      what somebody actually said yes to, which a diff rendered fresh from
+      today's page would not.
+
+    Because `before_hash` is in the key, a rejection also sticks: regenerating
+    against an unchanged page returns the existing rejected row rather than
+    asking again. A customer who said no once should not be asked weekly.
+    """
+
+    __tablename__ = "proposals"
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    site_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sites.id", ondelete="CASCADE"), nullable=False
+    )
+    # The run that generated it. SET NULL rather than CASCADE: a proposal
+    # outlives the run that suggested it, and losing an approval because a run
+    # was pruned would be absurd.
+    run_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("runs.id", ondelete="SET NULL")
+    )
+    # The finding this answers, by fingerprint rather than by finding id, for
+    # the same reason `finding_state` is keyed that way: the finding row is
+    # per run, the problem is not.
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    check_id: Mapped[str] = mapped_column(Text, nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    locator: Mapped[str] = mapped_column(Text, nullable=False)
+    before_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    after_text: Mapped[str] = mapped_column(Text, nullable=False)
+    before_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    diff: Mapped[str] = mapped_column(Text, nullable=False)
+    rationale: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # The `{{placeholders}}` the customer has to fill in. Stored so a UI can
+    # refuse to show a one-click copy button for a diff that is not ready.
+    placeholders: Mapped[Optional[list]] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="draft")
+    decided_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    decided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    decided_note: Mapped[Optional[str]] = mapped_column(Text)
+    # Why it was superseded: the page changed, or the finding went away. Said
+    # rather than inferred, because those are different stories to tell.
+    superseded_reason: Mapped[Optional[str]] = mapped_column(Text)
+    verified_fixed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "site_id",
+            "fingerprint",
+            "before_hash",
+            name="uq_proposals_site_fingerprint_before",
+        ),
+        Index("ix_proposals_site_status", "site_id", "status"),
+    )
+
+    @property
+    def needs_input(self) -> bool:
+        return bool(self.placeholders)
+
+    @property
+    def is_decided(self) -> bool:
+        return self.status in {"approved", "rejected"}
+
+
 class OAuthToken(Base):
     """A customer's Google credential, encrypted at rest (spec SS5).
 
@@ -453,6 +545,7 @@ TENANT_TABLES = (
     "oauth_tokens",
     "oauth_states",
     "notifications",
+    "proposals",
 )
 
 # How each table's rows are tied to an org, for the RLS policies and for the
@@ -469,4 +562,5 @@ TENANT_KEY = {
     "oauth_tokens": "org_id",
     "oauth_states": "org_id",
     "notifications": "org_id",
+    "proposals": "org_id",
 }

@@ -11,6 +11,14 @@ survive someone deploying this to see if it runs; a 403 does. Whole-site runs
 have no such escape hatch - they go through `app.runner`, which requires a
 verified site (spec SS6).
 
+**Why there are no proposal routes.** Milestone 8 generates fix proposals and
+records approvals, and an approval is a statement by a named user about a
+specific diff. Without authentication there is no named user, and an
+unauthenticated endpoint that took a user id would let anyone approve changes
+in any tenant's name - which is worse than the drive-by audit this file
+already disables, because the record would then be a lie rather than a gap.
+Approvals therefore go through `app.repository` until there is a login.
+
 **Why there is a Google callback route but no "connect" route.** Milestone 5
 added the OAuth flow, and only half of it can exist safely before
 authentication does. The callback is a browser redirect from Google: it cannot
@@ -33,7 +41,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import oauth, repository, runner
+from app import oauth, proposals, repository, runner
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
 from app.engine_loader import CHECKS, SECURITY_CHECKS, vendor_commit
@@ -104,6 +112,8 @@ def health() -> dict[str, Any]:
         "unverified_audit_enabled": unverified_audit_allowed(),
         "google_oauth_configured": oauth.is_configured(),
         "email_configured": email_module.is_configured(),
+        "proposal_generators": len(proposals.GENERATORS),
+        "proposal_declined_checks": len(proposals.DECLINED),
     }
 
 

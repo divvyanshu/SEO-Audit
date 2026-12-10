@@ -83,8 +83,12 @@ def audit_url(url: str) -> AuditResult:
         headers_available=engine_result.get("headers_available", False),
     )
 
-    # The extension seam. Empty until milestone 7, but wired now so that the
-    # vertical checks are never bolted on as a special case later.
+    # The extension seam. Facts first: the vertical checks do not read them,
+    # but the fix proposals do, and a proposal must never be built from a
+    # different reading of the page than the finding it answers.
+    result.facts.update(
+        engine_ext.extra_facts(html=content, url=final_url, facts=result.facts)
+    )
     result.findings.extend(
         engine_ext.run_extra_checks(
             html=content,
@@ -108,6 +112,7 @@ def audit_html(html: str, url: str, headers: Optional[dict[str, Any]] = None) ->
         checks_run=engine_result.get("summary", {}).get("checks_run", 0),
         headers_available=engine_result.get("headers_available", False),
     )
+    result.facts.update(engine_ext.extra_facts(html=html, url=url, facts=result.facts))
     result.findings.extend(
         engine_ext.run_extra_checks(html=html, url=url, facts=result.facts)
     )

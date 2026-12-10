@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import crypto, oauth, verification
+from app import crypto, oauth, proposals, verification
 from app.findings import AuditResult
 from app.models import (
     Finding,
@@ -24,6 +24,7 @@ from app.models import (
     Notification,
     OAuthState,
     OAuthToken,
+    Proposal,
     Run,
     Site,
     UrlPattern,
@@ -223,8 +224,38 @@ def reconcile_state(session: Session, run: Run, *, now: datetime | None = None) 
         state.fixed_at = moment
         delta.fixed.append(fingerprint)
 
+    if delta.fixed:
+        _close_proposals_for_fixed(session, run, delta.fixed, moment)
+
     session.flush()
     return delta
+
+
+def _close_proposals_for_fixed(
+    session: Session, run: Run, fingerprints: list[str], moment: datetime
+) -> None:
+    """The one place a proposal is ever marked as having landed.
+
+    An approved proposal whose finding has stopped appearing is the only
+    evidence this system can have that a change was actually made: we hold no
+    write access and take nobody's word for it. An undecided proposal for a
+    finding that went away is superseded rather than left in a queue asking
+    about a problem that no longer exists.
+    """
+    rows = session.scalars(
+        select(Proposal)
+        .where(Proposal.site_id == run.site_id)
+        .where(Proposal.fingerprint.in_(fingerprints))
+        .where(Proposal.status.in_(("approved", "draft")))
+    ).all()
+    for row in rows:
+        if row.status == "approved":
+            if row.verified_fixed_at is None:
+                row.verified_fixed_at = moment
+        else:
+            row.status = "superseded"
+            row.superseded_reason = "the finding this answered is no longer present"
+
 
 
 def finish_run(
@@ -249,6 +280,7 @@ def persist_audit(
     """Start a run, record one page, reconcile, finish. One transaction."""
     run = start_run(session, site_id=site_id, kind=kind, trigger=trigger, now=now)
     record_findings(session, run, result)
+    record_proposals(session, run, proposals.propose_all(result), now=now)
     delta = reconcile_state(session, run, now=now)
     finish_run(session, run, now=now)
     return delta
@@ -327,6 +359,12 @@ def persist_site_audit(
         if outcome.result is None:
             continue
         record_findings(session, run, outcome.result, url_pattern=outcome.pattern)
+        # Generated here, while the page's own facts are in hand. A proposal
+        # cannot be rebuilt later from the database: the finding is stored, the
+        # page is not, and a proposal derived from a different reading of the
+        # page than the finding it answers is exactly the thing `before_hash`
+        # exists to make impossible.
+        record_proposals(session, run, proposals.propose_all(outcome.result), now=now)
 
     delta = reconcile_state(session, run, now=now)
 
@@ -977,3 +1015,177 @@ def org_notification_recipients(session: Session) -> list[str]:
     from app.models import User
 
     return list(session.scalars(select(User.email).order_by(User.email)).all())
+
+
+# ---------------------------------------------------------------------------
+# Fix proposals and the approval record (milestone 8).
+#
+# Nothing in this section applies anything to a customer's site, and nothing
+# here takes a claim that something was applied. `verified_fixed_at` is set by
+# `reconcile_state`, from an audit that found the problem gone.
+# ---------------------------------------------------------------------------
+
+
+def record_proposals(
+    session: Session,
+    run: Run,
+    candidates: "list",
+    *,
+    now: datetime | None = None,
+) -> list[Proposal]:
+    """Store this run's fix proposals, one per (finding, observed page state).
+
+    Returns the rows that are now current for these candidates, whether this
+    call created them or an earlier run did. A candidate identical to one
+    already stored is NOT re-created: the unique key includes `before_hash`,
+    so an unchanged page yields the row that already exists, decision and all.
+    That is what makes a rejection stick instead of being re-asked weekly.
+
+    When the page HAS changed, the candidate is a new row and any undecided
+    proposal for the same fingerprint is superseded - an approval can only
+    ever be an approval of the diff that was shown.
+    """
+    moment = now or _now()
+    out: list[Proposal] = []
+    for candidate in candidates:
+        existing = session.scalars(
+            select(Proposal)
+            .where(Proposal.site_id == run.site_id)
+            .where(Proposal.fingerprint == candidate.fingerprint)
+            .where(Proposal.before_hash == candidate.before_hash)
+        ).first()
+        if existing is not None:
+            out.append(existing)
+            continue
+
+        # The page moved on. Earlier undecided proposals for this finding
+        # cannot be approved into the page as it now stands.
+        for stale in session.scalars(
+            select(Proposal)
+            .where(Proposal.site_id == run.site_id)
+            .where(Proposal.fingerprint == candidate.fingerprint)
+            .where(Proposal.status == "draft")
+        ).all():
+            stale.status = "superseded"
+            stale.superseded_reason = "the page changed after this was suggested"
+
+        row = Proposal(
+            org_id=run.org_id,
+            site_id=run.site_id,
+            run_id=run.id,
+            fingerprint=candidate.fingerprint,
+            check_id=candidate.check_id,
+            url=candidate.url,
+            kind=candidate.kind,
+            locator=candidate.locator,
+            before_text=candidate.before,
+            after_text=candidate.after,
+            before_hash=candidate.before_hash,
+            diff=candidate.diff(),
+            rationale=candidate.rationale,
+            placeholders=list(candidate.placeholders),
+            status="draft",
+            created_at=moment,
+        )
+        session.add(row)
+        out.append(row)
+    session.flush()
+    return out
+
+
+def proposals_for_site(
+    session: Session,
+    site_id: uuid.UUID,
+    *,
+    status: str | tuple[str, ...] | None = None,
+) -> list[Proposal]:
+    query = (
+        select(Proposal)
+        .where(Proposal.site_id == site_id)
+        .order_by(Proposal.url, Proposal.kind, Proposal.created_at)
+    )
+    if status is not None:
+        wanted = (status,) if isinstance(status, str) else status
+        query = query.where(Proposal.status.in_(wanted))
+    return list(session.scalars(query).all())
+
+
+def get_proposal(session: Session, proposal_id: uuid.UUID) -> Proposal | None:
+    return session.get(Proposal, proposal_id)
+
+
+class ProposalAlreadyDecided(Exception):
+    """A decided proposal cannot be decided again."""
+
+
+def _decide(
+    session: Session,
+    row: Proposal,
+    *,
+    status: str,
+    user_id: uuid.UUID | None,
+    note: str | None,
+    now: datetime | None,
+) -> Proposal:
+    if row.status != "draft":
+        # Not idempotent on purpose. A second approval arriving for a decided
+        # proposal means two people are looking at different states of the
+        # same page, and silently accepting it would hide that.
+        raise ProposalAlreadyDecided(
+            f"proposal {row.id} is already {row.status}"
+        )
+    row.status = status
+    row.decided_by = user_id
+    row.decided_at = now or _now()
+    row.decided_note = note
+    session.flush()
+    return row
+
+
+def approve_proposal(
+    session: Session,
+    row: Proposal,
+    *,
+    user_id: uuid.UUID | None = None,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> Proposal:
+    """Record that a human approved this exact diff.
+
+    Approval changes nothing on the customer's site. It moves the diff into
+    the changeset they can export and apply themselves, and it records who
+    said so and when, so "why is this in the patch?" has an answer.
+    """
+    return _decide(
+        session, row, status="approved", user_id=user_id, note=note, now=now
+    )
+
+
+def reject_proposal(
+    session: Session,
+    row: Proposal,
+    *,
+    user_id: uuid.UUID | None = None,
+    note: str | None = None,
+    now: datetime | None = None,
+) -> Proposal:
+    return _decide(
+        session, row, status="rejected", user_id=user_id, note=note, now=now
+    )
+
+
+def approved_changeset(session: Session, site_id: uuid.UUID) -> list[Proposal]:
+    """Everything approved and not yet observed as fixed.
+
+    "Not yet observed as fixed" rather than "not yet applied": we cannot know
+    what was applied, only what the next audit no longer finds.
+    """
+    return list(
+        session.scalars(
+            select(Proposal)
+            .where(Proposal.site_id == site_id)
+            .where(Proposal.status == "approved")
+            .where(Proposal.verified_fixed_at.is_(None))
+            .order_by(Proposal.url, Proposal.kind)
+        ).all()
+    )

@@ -110,6 +110,29 @@ def run_extra_checks(*, html: str, url: str, facts: dict[str, Any]) -> list[Find
     return out
 
 
+def extra_facts(*, html: str, url: str, facts: dict[str, Any]) -> dict[str, Any]:
+    """What our page model observed that the vendored engine's facts do not.
+
+    Separate from `run_extra_checks`, and every key prefixed `ext_`, because
+    `facts` is otherwise the vendored engine's record of what it saw and
+    quietly mixing our observations into it would make a later vendor upgrade
+    impossible to diff. Free to call: the page model is memoised, so this
+    reuses the parse the checks are about to do anyway.
+
+    Two keys, both for the fix proposals in `app/proposals.py`. A proposal may
+    only reuse words the page already wrote, so it needs the lead paragraph in
+    its original case; and it is gated on page kind for the same reason the
+    checks are.
+    """
+    from engine_ext import pagemodel
+
+    view = pagemodel.page_view(html, url, facts)
+    return {
+        "ext_lead_paragraph": view.lead,
+        "ext_page_kind": pagemodel.page_kind(view),
+    }
+
+
 def registered_check_count() -> int:
     return len(_REGISTRY)
 
