@@ -11,15 +11,18 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
+from sqlalchemy import func as sa_func
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import crypto, oauth, proposals, verification
+from app import crypto, metering, oauth, proposals, verification
 from app.findings import AuditResult
 from app.models import (
     Finding,
+    Org,
     FindingState,
     Notification,
     OAuthState,
@@ -28,6 +31,7 @@ from app.models import (
     Run,
     Site,
     UrlPattern,
+    UsageEvent,
 )
 
 
@@ -280,6 +284,7 @@ def persist_audit(
     """Start a run, record one page, reconcile, finish. One transaction."""
     run = start_run(session, site_id=site_id, kind=kind, trigger=trigger, now=now)
     record_findings(session, run, result)
+    record_usage(session, kind="page_audited", quantity=1, run=run, now=now)
     record_proposals(session, run, proposals.propose_all(result), now=now)
     delta = reconcile_state(session, run, now=now)
     finish_run(session, run, now=now)
@@ -331,6 +336,7 @@ def persist_site_audit(
     site_id: uuid.UUID,
     site_audit,
     trigger: str = "user",
+    notes: tuple[str, ...] = (),
     now: datetime | None = None,
 ) -> RunDelta:
     """Persist a whole-site run: patterns, findings, state reconciliation.
@@ -344,6 +350,10 @@ def persist_site_audit(
     the wrong trade. The run is only marked failed when nothing was audited at
     all, because then there is nothing to report and silence would read as a
     clean bill of health.
+
+    `notes` are caller-supplied sentences kept on the finished run alongside
+    any failure note - a run trimmed by a plan cap says so here, so a report
+    never presents a short run as a complete one.
     """
     run = start_run(
         session,
@@ -367,23 +377,31 @@ def persist_site_audit(
         record_proposals(session, run, proposals.propose_all(outcome.result), now=now)
 
     delta = reconcile_state(session, run, now=now)
+    # Metered from the outcomes, after the work and before the run closes: a
+    # run that is about to be marked failed still fetched pages, and a meter
+    # that only counts successes undercounts what the service actually did.
+    record_run_usage(session, run, site_audit, now=now)
 
     failures = site_audit.failures
     if failures and not site_audit.results:
         finish_run(
             session,
             run,
-            error=f"every audited page failed ({len(failures)} of {len(failures)})",
+            error="; ".join(
+                list(notes)
+                + [f"every audited page failed ({len(failures)} of {len(failures)})"]
+            ),
             now=now,
         )
         return delta
 
-    note = None
+    collected = list(notes)
     if failures:
-        note = (
+        collected.append(
             f"{len(failures)} of {len(site_audit.outcomes)} audited page(s) failed: "
             + "; ".join(f"{o.url} ({o.error})" for o in failures[:5])
         )
+    note = "; ".join(collected) if collected else None
     finish_run(session, run, now=now)
     if note:
         # Kept on the completed run: the digest has to be able to say the run
@@ -420,7 +438,15 @@ def add_site(
     `verified_at` is left NULL. There is no argument to set it, because a
     caller that could assert its own verification would make the whole check
     optional.
+
+    Raises `metering.CapExceeded` when the org is already at its plan's site
+    limit. Enforced here rather than in a route because this is the only way a
+    site gets created: a cap that lives in one of two callers is a cap.
     """
+    decision = cap_for_new_site(session, org_id)
+    if decision.refused:
+        raise metering.CapExceeded(decision)
+
     site = Site(
         org_id=org_id,
         origin=origin.rstrip("/"),
@@ -1188,4 +1214,207 @@ def approved_changeset(session: Session, site_id: uuid.UUID) -> list[Proposal]:
             .where(Proposal.verified_fixed_at.is_(None))
             .order_by(Proposal.url, Proposal.kind)
         ).all()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Metering, caps and statements (spec SS11).
+# ---------------------------------------------------------------------------
+#
+# Everything in this section reads and writes under RLS like the rest of the
+# module, which is what makes "this org's usage" a query rather than a filter
+# somebody has to remember. The arithmetic itself lives in `app/metering.py`
+# and is pure, so the rate card can be reasoned about without a database.
+
+
+def org_row(session: Session, org_id: uuid.UUID) -> Org | None:
+    """The org, or None if it is another tenant's - RLS hides it either way."""
+    return session.get(Org, org_id)
+
+
+def plan_for_org(session: Session, org_id: uuid.UUID) -> metering.Plan:
+    """The rate-card row this org is on.
+
+    Raises `metering.UnknownPlan` for a plan name that is not in the card. That
+    is the loud failure on purpose: an org with a typo in its plan must not
+    quietly become free, and must not quietly become unlimited.
+    """
+    org = org_row(session, org_id)
+    if org is None:
+        raise LookupError(f"org {org_id} not found")
+    return metering.plan_for(org.plan)
+
+
+def set_org_plan(session: Session, org_id: uuid.UUID, plan_name: str) -> Org:
+    """Move an org to another plan, validating the name against the rate card."""
+    metering.plan_for(plan_name)
+    org = org_row(session, org_id)
+    if org is None:
+        raise LookupError(f"org {org_id} not found")
+    org.plan = plan_name
+    session.flush()
+    return org
+
+
+def record_usage(
+    session: Session,
+    *,
+    kind: str,
+    quantity: int | float | Decimal,
+    org_id: uuid.UUID | None = None,
+    site_id: uuid.UUID | None = None,
+    run: Run | None = None,
+    cost_micros: int = 0,
+    now: datetime | None = None,
+) -> UsageEvent:
+    """Record one metered quantity.
+
+    `cost_micros` defaults to zero and is almost never passed: pricing happens
+    when a statement is built, from the period's totals and the rate card in
+    force. See the asymmetry note at the top of `app/metering.py` for why this
+    differs from a proposal's frozen diff.
+
+    The org comes from the run when there is one, then the site, and only then
+    from `org_id` - which exists for the handful of events that belong to no
+    site at all, such as an email to the org. RLS would reject a cross-tenant
+    write anyway; this ordering means a caller cannot even try.
+    """
+    metering.check_kind(kind)
+    amount = quantity if isinstance(quantity, Decimal) else Decimal(str(quantity))
+    if amount < 0:
+        raise ValueError("a metered quantity cannot be negative")
+
+    resolved_site = run.site_id if run is not None else site_id
+    resolved_org = run.org_id if run is not None else org_id
+    if resolved_org is None and resolved_site is not None:
+        site = get_site(session, resolved_site)
+        if site is None:
+            raise LookupError(f"site {resolved_site} not found")
+        resolved_org = site.org_id
+    if resolved_org is None:
+        raise ValueError("record_usage needs a run, a site_id or an org_id")
+
+    event = UsageEvent(
+        org_id=resolved_org,
+        site_id=resolved_site,
+        run_id=run.id if run is not None else None,
+        kind=kind,
+        quantity=amount,
+        cost_micros=cost_micros,
+        occurred_at=now or _now(),
+    )
+    session.add(event)
+    session.flush()
+    return event
+
+
+def record_run_usage(
+    session: Session, run: Run, site_audit, *, now: datetime | None = None
+) -> list[UsageEvent]:
+    """Meter one whole-site run from its observed outcomes.
+
+    Every quantity here is counted off something that happened: pages whose
+    audit returned a result, pages whose fetch failed, and the discovery
+    fetches the inventory itself reports. None of them is the run's budget,
+    which is what was permitted rather than what occurred.
+    """
+    audited = len(site_audit.results)
+    failed = len(site_audit.failures)
+    discovered = int(getattr(site_audit.plan.inventory, "pages_fetched", 0) or 0)
+
+    events: list[UsageEvent] = []
+    for kind, quantity in (
+        ("page_audited", audited),
+        ("page_failed", failed),
+        ("page_discovered", discovered),
+        ("site_run", 1),
+    ):
+        if quantity:
+            events.append(
+                record_usage(session, kind=kind, quantity=quantity, run=run, now=now)
+            )
+    return events
+
+
+def usage_events_in_period(
+    session: Session, *, now: datetime | None = None
+) -> list[UsageEvent]:
+    start, end = metering.period_bounds(now or _now())
+    return list(
+        session.scalars(
+            select(UsageEvent)
+            .where(UsageEvent.occurred_at >= start)
+            .where(UsageEvent.occurred_at < end)
+            .order_by(UsageEvent.occurred_at, UsageEvent.id)
+        ).all()
+    )
+
+
+def usage_in_period(
+    session: Session, *, now: datetime | None = None
+) -> dict[str, Decimal]:
+    """This org's metered quantities for the current billing period, by kind.
+
+    Summed in the database rather than in Python: the row count for a busy org
+    over a month is not something to pull across the wire to add up.
+    """
+    start, end = metering.period_bounds(now or _now())
+    rows = session.execute(
+        select(UsageEvent.kind, sa_func.sum(UsageEvent.quantity))
+        .where(UsageEvent.occurred_at >= start)
+        .where(UsageEvent.occurred_at < end)
+        .group_by(UsageEvent.kind)
+    ).all()
+    return {kind: Decimal(str(total or 0)) for kind, total in rows}
+
+
+def pages_used_in_period(session: Session, *, now: datetime | None = None) -> int:
+    """Billable pages this org has used in the current period."""
+    return metering.pages_used(usage_in_period(session, now=now))
+
+
+def site_count(session: Session) -> int:
+    """How many sites this org has. RLS scopes it; there is no org_id to pass."""
+    return int(session.scalar(select(sa_func.count()).select_from(Site)) or 0)
+
+
+def cap_for_new_site(
+    session: Session, org_id: uuid.UUID, *, now: datetime | None = None
+) -> metering.CapDecision:
+    return metering.decide_sites(site_count(session), plan=plan_for_org(session, org_id))
+
+
+def cap_for_site_run(
+    session: Session,
+    site: Site,
+    requested: int,
+    *,
+    now: datetime | None = None,
+) -> metering.CapDecision:
+    """How many pages this site's next run may fetch.
+
+    Read before the crawl, so a refusal costs the customer's server nothing.
+    """
+    return metering.decide_pages(
+        requested,
+        used=pages_used_in_period(session, now=now),
+        plan=plan_for_org(session, site.org_id),
+    )
+
+
+def statement_for_org(
+    session: Session, org_id: uuid.UUID, *, now: datetime | None = None
+) -> metering.Statement:
+    """This org's statement for the current period. Derived, never stored."""
+    org = org_row(session, org_id)
+    if org is None:
+        raise LookupError(f"org {org_id} not found")
+    moment = now or _now()
+    start, end = metering.period_bounds(moment)
+    return metering.build_statement(
+        org_name=org.name,
+        plan=metering.plan_for(org.plan),
+        usage=usage_in_period(session, now=moment),
+        period_start=start,
+        period_end=end,
     )

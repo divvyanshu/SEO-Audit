@@ -1,13 +1,14 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 8** of the
+SEO agent for Indian financial-content sites. Through **milestone 9** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
 a Google connection whose credentials are encrypted at rest, a scheduler that
 audits on a cadence and emails what changed, nine checks of our own that a
 general SEO tool does not have, and concrete fix proposals that a human
-approves one diff at a time.
+approves one diff at a time, and per-org metering with plan caps that refuse a
+run before it touches anybody's server.
 
 ## Status
 
@@ -21,6 +22,7 @@ approves one diff at a time.
 | 6. Scheduler + fingerprint drift + digest | **done** |
 | 7. `engine_ext` vertical checks | **done** (9 checks) |
 | 8. Proposals + approval diff | **done** (15 generators, 9 refusals) |
+| 9. Metering + caps + billing | **done** (4 plans, 6 metered kinds, no payment credential) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -144,6 +146,54 @@ There are no HTTP routes for any of this yet, for the same reason there is no
 "connect" route: an approval is a statement by a named user, there is no login
 to name one, and an endpoint that took a user id on trust would make the
 record a lie rather than a gap.
+
+## Metering, caps and the statement
+
+Usage lives in `usage_events`, the rate card and all the arithmetic live in
+`app/metering.py`, and the three rules are the same shape as the ones above.
+
+**A usage event records what happened, not what was permitted.** Quantities
+are counted off outcomes - pages whose audit returned a result, pages whose
+fetch failed, discovery fetches the inventory reports, emails the provider
+accepted - never off a budget or a plan limit. It is the same rule as
+`urls_seen` vs `urls_audited` one layer down: the number a customer is billed
+on has to be the number that happened. A page that failed is metered as
+`page_failed` and never counts against an allowance, because it produced no
+findings, no proposals and no report line.
+
+**A cap is a refusal before the work, not a surprise on the bill.** The cap is
+read in `runner.run_site_audit` next to the verification gate, before Google
+and before robots.txt. A test hands a refused run a fetcher that fails the
+test if it is ever called. Where some allowance is left but not enough, the
+run is trimmed rather than refused and the trim is kept on the run, so no
+report can present a short run as a complete one. A capped site keeps its
+cadence and its failure count instead of climbing the backoff ladder: an org
+out of allowance has not malfunctioned, and an upgrade should not leave them
+waiting through an exponential delay. The owner is told once per billing
+period, deduped by org rather than by site, because ten capped sites are one
+piece of news.
+
+**Nothing here charges anybody.** There is no payment credential in this
+codebase and no code path that could use one, exactly as `app/proposals.py`
+has no write access to a customer's site. What this produces is a *statement*:
+a line-itemed derivation from stored quantities that a human reads before any
+money moves, and that a finance team can recompute from the events themselves
+- there is a test that does precisely that. `/health` reports
+`payments_configured: false` as a fact an operator can read off the deployment
+rather than a thing they have to trust.
+
+Money is integer micros - a millionth of a rupee - and never a float. Pricing
+happens when a statement is built, not when an event is written, which is the
+one deliberate asymmetry with milestone 8: a proposal freezes its diff because
+the page moves underneath it, while a rate card is policy and a statement
+derived from quantities can be recomputed and checked. Freezing a price into
+every row would mean a rate change had to rewrite history to stay consistent.
+
+Plans are four rows in one table (`trial`, `starter`, `growth`, `scale`), and
+every number a customer could be charged is in it; nothing else in the
+codebase contains a price. A hard cap and a per-page overage differ by one
+field. The free tier is a cap of a hundred pages, not a special case - which
+is the same reason Altstock is tenant one rather than a branch.
 
 ## The scheduler and the digest
 
@@ -303,6 +353,7 @@ app/
   scheduler.py      cadence arithmetic, one tick, backoff; the clock is an argument
   digest.py         what changed this week, as text and HTML from one payload
   proposals.py      fix generators, the diff, and the refusals — applies nothing
+  metering.py       the rate card, cap arithmetic and statements — charges nothing
   email.py          Resend; an endpoint allowlist, not url_safety
   worker.py         `python -m app.worker` — one pass over every tenant
   models.py         SQLAlchemy models, tenant-scoped
@@ -381,6 +432,14 @@ reconciliation, from an audit that no longer finds the problem. A generator
 may put no word into a customer's page that the page did not already write,
 beyond a short boilerplate list and explicit `{{placeholders}}`.
 
+**Nothing charges anybody.** There is no payment credential and no code path
+that could use one. A statement is derived from stored quantities and can be
+recomputed from them; a test asserts no payment provider is imported anywhere
+in `app/`, and `/health` reports `payments_configured: false`.
+
+**A metered quantity is an observed count.** It comes from outcomes, never
+from a budget or a plan limit, and money is integer micros throughout.
+
 **One clock per pass.** `persist_site_audit` and `reconcile_state` take `now`
 rather than reading the wall clock, because the digest derives its window from
 the scheduler's clock and then asks which findings were first seen inside it.
@@ -389,7 +448,9 @@ run that found them: one week reports nothing, the next reports everything as
 new.
 
 **Tenant data is read through `tenant_session` only.** No function in
-`repository.py` takes an `org_id` to filter by — the database does that, via
+`repository.py` takes an `org_id` to filter by — where one is passed it is a
+primary key being looked up (an org row, the org a new site belongs to), and
+the database still decides whether that row is visible. Filtering is done via
 RLS policies that are both enabled and *forced*. `admin_session` bypasses it and
 is for migrations and tests.
 

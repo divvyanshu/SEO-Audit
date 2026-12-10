@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 logger = logging.getLogger("seo-agent.runner")
 
-from app import crawl, gsc, oauth, repository, verification
+from app import crawl, gsc, metering, oauth, repository, verification
 from app.findings import AuditResult
 from app.models import OAuthToken, Site
 from app.verification import SiteNotVerified, VerificationResult
@@ -84,6 +84,14 @@ def run_site_audit(
     point of milestone 4: the refusal happens before any request leaves the
     building, not after a crawl that then fails to save.
 
+    Raises `metering.CapExceeded` for an org with no page allowance left, in
+    the same place and for the same reason as the verification gate: before any
+    request leaves the building. A cap that let the crawl happen and then
+    withheld the findings would have spent the customer's server's time
+    anyway. Where some allowance is left but not enough, the run is trimmed
+    rather than refused, and the trim is recorded on the run so no report can
+    present a short run as a complete one.
+
     `use_search_console` governs whether impression data is fetched to
     prioritise the sample. It defaults on and degrades to a flat priority if
     anything about the connection is broken; pass `priority` directly to
@@ -97,6 +105,12 @@ def run_site_audit(
     # below this line can run without the capability it returns.
     auth = verification.authorise(site)
 
+    # The plan cap, read before anything is fetched - Google included.
+    cap = repository.cap_for_site_run(session, site, budget, now=now)
+    if cap.refused:
+        raise metering.CapExceeded(cap)
+    notes: tuple[str, ...] = (f"capped by plan: {cap.reason}",) if cap.capped else ()
+
     # Search Console impressions, when the org has a connection. Asked for
     # after the verification gate, not before: an unverified site should not
     # cause any outbound request at all, Google included.
@@ -105,7 +119,7 @@ def run_site_audit(
 
     site_audit = crawl.crawl_and_audit(
         auth,
-        budget=budget,
+        budget=cap.allowed,
         discovery_budget=discovery_budget,
         fetcher=fetcher,
         auditor=auditor,
@@ -116,6 +130,7 @@ def run_site_audit(
         site_id=site_id,
         site_audit=site_audit,
         trigger=trigger,
+        notes=notes,
         # The same clock the scheduler used, so this run's findings land inside
         # the window the digest will ask about.
         now=now,
@@ -127,6 +142,11 @@ def run_site_audit(
 # ---------------------------------------------------------------------------
 # The Google connection (spec SS5).
 # ---------------------------------------------------------------------------
+
+
+# Re-exported so a caller that handles "this run cannot happen" does not need
+# to know whether the refusal came from ownership or from billing.
+CapExceeded = metering.CapExceeded
 
 
 class NoGoogleConnection(Exception):
@@ -275,21 +295,32 @@ def search_priority(
             session, config=config, transport=transport, now=now
         )
         properties = gsc.list_properties(access_token, transport=api_transport)
+        # Metered one event per request actually made, rather than a constant
+        # per call site: a count written next to the call cannot drift from
+        # the number of requests the way a hardcoded total would.
+        repository.record_usage(
+            session, kind="gsc_query", quantity=1, site_id=site.id, now=now
+        )
         owner = gsc.owning_property(properties, site.origin)
         if owner is None:
             return {}
-        return gsc.top_pages(
+        pages = gsc.top_pages(
             access_token,
             owner.site_url,
             today=now.date() if now else None,
             transport=api_transport,
         )
+        repository.record_usage(
+            session, kind="gsc_query", quantity=1, site_id=site.id, now=now
+        )
+        return pages
     except (NoGoogleConnection, oauth.OAuthError, gsc.GscError) as exc:
         logger.info("no Search Console priority for %s: %s", site.origin, exc)
         return {}
 
 
 __all__ = [
+    "CapExceeded",
     "NoGoogleConnection",
     "SiteNotVerified",
     "begin_google_connection",

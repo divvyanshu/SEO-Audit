@@ -11,6 +11,15 @@ survive someone deploying this to see if it runs; a 403 does. Whole-site runs
 have no such escape hatch - they go through `app.runner`, which requires a
 verified site (spec SS6).
 
+**Why `payments_configured` is a constant False.**
+
+It is in `/health` next to the other integration flags because the honest
+answer to "can this service charge me?" is a fact an operator should be able
+to read off the deployment, not a thing they have to trust. There is no
+payment credential in this codebase and no code path that could use one; a
+statement is produced for a human to read. The field is there so that the day
+that changes, it changes visibly.
+
 **Why there are no proposal routes.** Milestone 8 generates fix proposals and
 records approvals, and an approval is a statement by a named user about a
 specific diff. Without authentication there is no named user, and an
@@ -41,7 +50,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import oauth, proposals, repository, runner
+from app import metering, oauth, proposals, repository, runner
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
 from app.engine_loader import CHECKS, SECURITY_CHECKS, vendor_commit
@@ -114,6 +123,10 @@ def health() -> dict[str, Any]:
         "email_configured": email_module.is_configured(),
         "proposal_generators": len(proposals.GENERATORS),
         "proposal_declined_checks": len(proposals.DECLINED),
+        "plans": sorted(metering.PLANS),
+        "metered_kinds": len(metering.METERED_KINDS),
+        "currency": metering.CURRENCY,
+        "payments_configured": False,
     }
 
 

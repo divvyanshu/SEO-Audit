@@ -42,7 +42,7 @@ from typing import Any, Callable, Optional
 from sqlalchemy.orm import Session
 
 from app import email as email_module
-from app import repository
+from app import metering, repository
 from app.models import FindingState, Notification, Site, UrlPattern
 
 logger = logging.getLogger("seo-agent.digest")
@@ -567,6 +567,91 @@ def send_verification_failed(
     return row.id
 
 
+CAP_REACHED_SUBJECT = "Your audit allowance for {period} is used up"
+
+
+def render_cap_reached(decision: Any, *, period: str) -> tuple[str, str]:
+    """Text and HTML for "we have stopped auditing because the plan ran out".
+
+    Same reasoning as the verification notice: the product going quiet is the
+    thing to prevent, because a customer who stops hearing from it concludes
+    their site is clean. It says what the numbers were, so the message can be
+    checked rather than believed.
+    """
+    used = getattr(decision, "used", 0)
+    limit = getattr(decision, "limit", 0)
+    plan = getattr(decision, "plan", "")
+    text = (
+        f"Scheduled audits are paused for the rest of {period}.\n\n"
+        f"Plan: {plan}\n"
+        f"Pages used this period: {used:,} of {limit:,}\n\n"
+        "Nothing has been deleted and past findings are still in the app. "
+        "Audits resume automatically at the start of the next period, or "
+        "immediately on a larger plan.\n"
+    )
+    html = (
+        f"<h2>Audit allowance used up for {html_escape.escape(period)}</h2>"
+        f"<p><strong>Plan:</strong> {html_escape.escape(str(plan))}<br>"
+        f"<strong>Pages used this period:</strong> {used:,} of {limit:,}</p>"
+        "<p>Scheduled audits are <strong>paused</strong> for the rest of the "
+        "period. Nothing has been deleted, and past findings are still in the "
+        "app.</p>"
+        "<p>Audits resume automatically at the start of the next period, or "
+        "immediately on a larger plan.</p>"
+    )
+    return text, html
+
+
+def send_cap_reached(
+    session: Session,
+    site: Site,
+    decision: Any,
+    *,
+    sender: Optional[Callable[..., str]] = None,
+    now: Optional[datetime] = None,
+    config: Optional[email_module.MailConfig] = None,
+) -> Optional[uuid.UUID]:
+    """Tell the org its allowance is gone. At most one per billing period.
+
+    Deduplicated by org and period rather than by site and day, because the
+    allowance is an org-level fact: ten capped sites are one piece of news, and
+    sending it ten times would be the service shouting about its own billing.
+    """
+    moment = now or _now()
+    recipients = repository.org_notification_recipients(session)
+    if not recipients:
+        return None
+
+    period = metering.period_label(metering.period_bounds(moment)[0])
+    subject = CAP_REACHED_SUBJECT.format(period=period)
+    row = repository.claim_notification(
+        session,
+        org_id=site.org_id,
+        site_id=None,
+        kind="cap_reached",
+        dedupe_key=f"cap-reached:{site.org_id}:{moment.strftime('%Y-%m')}",
+        recipient=", ".join(recipients),
+        subject=subject,
+        payload={"decision": decision.summary() if hasattr(decision, "summary") else {}},
+    )
+    if row is None:
+        return None
+
+    text, html = render_cap_reached(decision, period=period)
+    _deliver(
+        session,
+        row,
+        recipients=recipients,
+        subject=subject,
+        text=text,
+        html=html,
+        sender=sender,
+        config=config,
+        now=moment,
+    )
+    return row.id
+
+
 def _deliver(
     session: Session,
     row: Notification,
@@ -608,9 +693,21 @@ def _deliver(
     repository.mark_notification_sent(
         session, row, provider_message_id=message_id, now=now
     )
+    # Metered only on a message the provider accepted. A suppressed or failed
+    # email cost nothing and told the customer nothing, and billing either way
+    # would make the meter disagree with the notification row beside it.
+    repository.record_usage(
+        session,
+        kind="email_sent",
+        quantity=1,
+        org_id=row.org_id,
+        site_id=row.site_id,
+        now=now,
+    )
 
 
 __all__ = [
+    "CAP_REACHED_SUBJECT",
     "DIGEST_WINDOW",
     "FindingLine",
     "PatternLine",
@@ -619,7 +716,9 @@ __all__ = [
     "digest_dedupe_key",
     "render_html",
     "render_text",
+    "render_cap_reached",
     "render_verification_failed",
+    "send_cap_reached",
     "send_site_digest",
     "send_verification_failed",
 ]

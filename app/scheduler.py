@@ -16,6 +16,12 @@ uses `FOR UPDATE SKIP LOCKED`; two workers can run and neither double-audits
 nor double-emails. Assuming a single worker is an assumption that holds until
 the first overlapping deploy.
 
+**A plan cap is not a malfunction.** An org out of allowance has its runs
+refused, but the site keeps its cadence and its failure count: backing it off
+exponentially would punish a customer for their own billing and leave them
+waiting days after an upgrade. Nothing is fetched, and the owner is told once
+per billing period.
+
 **The clock is an argument.** Every function takes `now`, so cadence arithmetic
 is tested rather than hoped at - including the two cases that bite: a weekly
 run whose weekday is today but whose hour has passed, and a run that was missed
@@ -39,7 +45,7 @@ from typing import Any, Callable, Optional
 from sqlalchemy.orm import Session
 
 from app import digest as digest_module
-from app import repository, runner, verification
+from app import metering, repository, runner, verification
 from app.models import Site
 
 logger = logging.getLogger("seo-agent.scheduler")
@@ -198,6 +204,10 @@ class TickReport:
         return [o for o in self.outcomes if not o.ok]
 
     @property
+    def capped(self) -> list[SiteOutcome]:
+        return [o for o in self.outcomes if o.action == "capped"]
+
+    @property
     def emails(self) -> list[SiteOutcome]:
         return [o for o in self.outcomes if o.notification_id is not None]
 
@@ -205,6 +215,7 @@ class TickReport:
         return {
             "sites": len(self.outcomes),
             "audited": len(self.audited),
+            "capped": len(self.capped),
             "failed": len(self.failures),
             "emailed": len(self.emails),
         }
@@ -305,14 +316,42 @@ def _run_one(
                 notification_id=notification_id,
             )
 
-    delta = runner.run_site_audit(
-        session,
-        site.id,
-        budget=site.pages_budget or 50,
-        trigger="schedule",
-        now=now,
-        **run_io,
-    )
+    try:
+        delta = runner.run_site_audit(
+            session,
+            site.id,
+            budget=site.pages_budget or 50,
+            trigger="schedule",
+            now=now,
+            **run_io,
+        )
+    except metering.CapExceeded as exc:
+        # Not a failure of the site, so it does not go on the backoff ladder:
+        # `consecutive_failures` stays where it is and the schedule keeps its
+        # normal slot. The moment the period rolls over or the plan changes,
+        # this site should resume on its own day rather than climb out of an
+        # exponential delay it did nothing to earn. Re-checking costs one
+        # query and no requests to anybody's server.
+        notification_id = None
+        if send_digests:
+            notification_id = digest_module.send_cap_reached(
+                session, site, exc.decision, sender=sender, now=now
+            )
+        repository.record_schedule_outcome(
+            session,
+            site,
+            next_run_at=next_run_after(site, now=now),
+            succeeded=True,
+            now=now,
+        )
+        return SiteOutcome(
+            site_id=site.id,
+            origin=site.origin,
+            ok=True,
+            action="capped",
+            detail=exc.decision.reason,
+            notification_id=notification_id,
+        )
     repository.record_schedule_outcome(
         session,
         site,
