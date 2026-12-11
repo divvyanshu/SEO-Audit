@@ -26,6 +26,14 @@ from app.db import admin_session, tenant_session
 from app.main import app
 from app.models import ApiKey, AuthSession, LoginToken, User
 
+# A fixed moment, for everything that asserts on a lifetime.
+#
+# Credentials minted at this moment must NOT be presented through a route: a
+# route reads the real clock, there is no seam to inject one, and the sign-in
+# TTL is fifteen minutes - so such a test passes for fifteen minutes and then
+# fails forever. One did. Anything that goes through `client` therefore mints
+# at the real clock (`_sign_in` with no `now`), and the handful of tests that
+# assert on an expiry mint their own pinned credential instead.
 NOW = dt.datetime(2026, 12, 11, 9, 0, tzinfo=dt.timezone.utc)
 APP_DIR = Path(__file__).resolve().parent.parent / "app"
 
@@ -63,8 +71,14 @@ def other_tenant(tenant):
     )
 
 
-def _sign_in(email: str, *, now: dt.datetime = NOW) -> tuple[str, auth.Caller]:
-    """Request a code and spend it, the way a customer would."""
+def _sign_in(
+    email: str, *, now: dt.datetime | None = None
+) -> tuple[str, auth.Caller]:
+    """Request a code and spend it, the way a customer would.
+
+    Real clock by default, so the session it returns is still valid when a
+    route checks it. Pass `now` only when the test asserts on a lifetime.
+    """
     sender = Sender()
     request = auth.request_login(email, now=now, sender=sender)
     assert request.issued and request.code
@@ -235,6 +249,12 @@ class TestRequestingACode:
         with pytest.raises(auth.RateLimited):
             auth.request_login("owner@one.example.in", now=NOW)
 
+    def test_a_code_minted_now_is_accepted_now(self, tenant):
+        """The real-clock path, which is the one the routes take."""
+        request = auth.request_login("owner@one.example.in")
+        token, caller = auth.exchange_login_token(request.code)
+        assert auth.authenticate(token).user_id == caller.user_id
+
     def test_a_spent_code_does_not_count_against_the_burst(self, tenant):
         for _ in range(auth.LOGIN_BURST):
             request = auth.request_login("owner@one.example.in", now=NOW)
@@ -256,7 +276,7 @@ class TestRequestingACode:
 
 class TestSpendingACode:
     def test_it_returns_a_session_that_names_the_person(self, tenant):
-        token, caller = _sign_in("owner@one.example.in")
+        token, caller = _sign_in("owner@one.example.in", now=NOW)
         assert token.startswith("ses_")
         assert caller.org_id == tenant.org_id
         assert caller.user_id == tenant.owner_id
@@ -326,16 +346,18 @@ class TestAuthenticating:
         assert auth.revoke_session(signed_in["caller"], now=NOW) is True
         assert auth.revoke_session(signed_in["caller"], now=NOW) is False
 
-    def test_an_expired_session_is_refused(self, signed_in):
+    def test_an_expired_session_is_refused(self, tenant):
+        token, _ = _sign_in("owner@one.example.in", now=NOW)
         too_late = NOW + auth.SESSION_TTL + dt.timedelta(seconds=1)
         with pytest.raises(auth.InvalidCredential):
-            auth.authenticate(signed_in["token"], now=too_late)
+            auth.authenticate(token, now=too_late)
 
-    def test_a_session_is_never_silently_extended(self, signed_in):
+    def test_a_session_is_never_silently_extended(self, tenant):
         """Using it does not buy more time; that is what an expiry is for."""
-        auth.authenticate(signed_in["token"], now=NOW + dt.timedelta(days=13))
+        token, caller = _sign_in("owner@one.example.in", now=NOW)
+        auth.authenticate(token, now=NOW + dt.timedelta(days=13))
         with admin_session() as session:
-            row = session.get(AuthSession, signed_in["caller"].credential_id)
+            row = session.get(AuthSession, caller.credential_id)
             assert row.expires_at.replace(tzinfo=dt.timezone.utc) == NOW + auth.SESSION_TTL
 
     def test_a_deleted_person_has_no_session(self, signed_in):
@@ -539,7 +561,8 @@ class TestTheLoginRoutes:
         assert response.status_code == 429
 
     def test_exchanging_a_code_returns_a_working_token(self, client, tenant):
-        request = auth.request_login("owner@one.example.in", now=NOW)
+        # No pinned `now`: the route below reads the real clock.
+        request = auth.request_login("owner@one.example.in")
         response = client.post("/auth/exchange", json={"code": request.code})
         assert response.status_code == 200
         payload = response.json()
