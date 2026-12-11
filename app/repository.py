@@ -1373,6 +1373,16 @@ def pages_used_in_period(session: Session, *, now: datetime | None = None) -> in
     return metering.pages_used(usage_in_period(session, now=now))
 
 
+def sites_of_org(session: Session) -> list[Site]:
+    """Every site in the scoped org. No org filter here on purpose.
+
+    There is nothing to filter by: the session is scoped and row-level
+    security has already decided which rows exist. A `where org_id = ...`
+    would read like the thing keeping tenants apart, and it is not.
+    """
+    return list(session.scalars(select(Site).order_by(Site.origin)).all())
+
+
 def site_count(session: Session) -> int:
     """How many sites this org has. RLS scopes it; there is no org_id to pass."""
     return int(session.scalar(select(sa_func.count()).select_from(Site)) or 0)

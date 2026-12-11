@@ -525,6 +525,130 @@ class OAuthState(Base):
 
 
 
+# ---------------------------------------------------------------------------
+# Caller authentication (spec SS12).
+# ---------------------------------------------------------------------------
+#
+# Three credentials, one storage rule: **what is stored is a hash, not the
+# secret.** An OAuth refresh token is sealed with `app.crypto` because we have
+# to replay it to Google; a login token, a session token and an API key are
+# only ever compared against what a caller presented, so a hash is enough -
+# and a hash cannot be stolen back out of the database and used.
+#
+# The hash is a plain SHA-256 rather than a password KDF. That is correct here
+# and would be wrong for a password: these secrets are 256 bits from the
+# system CSPRNG, so there is no guessable structure for a slow hash to defend.
+# Using argon2 on them would be ritual, not security.
+#
+# Each row's primary key is the credential's PUBLIC half, which the caller
+# sends alongside the secret. So a lookup is an indexed hit on one row and the
+# comparison is constant-time against that row - not a scan, and not a hash
+# used as a search key.
+
+
+class LoginToken(Base):
+    """One emailed sign-in link. Single use, minutes long.
+
+    Deliberately not modelled on `OAuthState`, whose primary key *is* its
+    secret. That is sound there: `state` is a CSRF nonce that authenticates a
+    flow we started, not a caller. A login token is a bearer credential - it
+    names a person to us - so it is stored hashed like the others.
+    """
+
+    __tablename__ = "login_tokens"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    secret_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    # The address as the request typed it, lowercased. Kept apart from
+    # `users.email` so that "who asked for this link?" survives the user
+    # later changing their address.
+    requested_for: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_login_tokens_expiry", "expires_at"),
+        Index("ix_login_tokens_requested_for", "requested_for"),
+    )
+
+
+class AuthSession(Base):
+    """A signed-in user.
+
+    Named `AuthSession` because `Session` in this codebase means a SQLAlchemy
+    session, and a model that shadowed it would make every type annotation in
+    `app/repository.py` a guessing game.
+
+    `expires_at` is absolute and never extended. A sliding window would mean a
+    stolen token stays valid for as long as the thief keeps using it, which is
+    the opposite of what an expiry is for; `last_seen_at` is recorded for the
+    audit trail, not to buy more time.
+    """
+
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    secret_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    last_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_auth_sessions_expiry", "expires_at"),)
+
+
+class ApiKey(Base):
+    """A machine credential. Names an org and no person.
+
+    That absence is the point, and it is enforced rather than noted: there is
+    no `user_id` column for a route to read a human out of. Work that has to be
+    attributable to a named person - approving a diff that will change
+    somebody's page - is refused to an API key, because a record naming a user
+    who did not act would be worse than no record at all.
+    """
+
+    __tablename__ = "api_keys"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    label: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    secret_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    # Who minted it. SET NULL rather than CASCADE: deleting a person must not
+    # silently delete the key their systems are still authenticating with.
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
 # Tables carrying tenant data. RLS is asserted over exactly this list, and the
 # test that walks it is what stops a new table shipping without a policy.
 #
@@ -546,6 +670,9 @@ TENANT_TABLES = (
     "oauth_states",
     "notifications",
     "proposals",
+    "login_tokens",
+    "auth_sessions",
+    "api_keys",
 )
 
 # How each table's rows are tied to an org, for the RLS policies and for the
@@ -563,4 +690,7 @@ TENANT_KEY = {
     "oauth_states": "org_id",
     "notifications": "org_id",
     "proposals": "org_id",
+    "login_tokens": "org_id",
+    "auth_sessions": "org_id",
+    "api_keys": "org_id",
 }

@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
-from app import oauth, repository
+from app import auth, oauth, repository
 from app.db import admin_session, tenant_session
 from app.findings import AuditResult, Finding, fingerprint
 from app.models import TENANT_KEY, TENANT_TABLES, Finding as FindingRow, Site
@@ -108,6 +108,18 @@ def seeded(two_orgs):
                 recipient=f"owner@{label}.example.in",
                 subject=f"{label}.example.in: 1 new SEO issue",
             )
+
+        # A sign-in code, the session it was spent for, and an API key. Seeded
+        # through the real auth calls rather than by inserting rows, so the
+        # walk below is testing the credentials this service actually issues.
+        # They open their own sessions - resolving a credential is admin work
+        # by necessity - which is why this sits outside the block above.
+        request = auth.request_login(f"owner@{label}.example.in")
+        assert request.issued
+        _, caller = auth.exchange_login_token(request.code)
+        auth.create_api_key(caller, label=f"{label} key")
+        # And a second, unspent code, so `login_tokens` holds a live row too.
+        auth.request_login(f"owner@{label}.example.in")
     return two_orgs
 
 

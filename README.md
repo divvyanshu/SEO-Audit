@@ -1,6 +1,6 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 10** of the
+SEO agent for Indian financial-content sites. Through **milestone 11** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
@@ -8,8 +8,9 @@ a Google connection whose credentials are encrypted at rest, a scheduler that
 audits on a cadence and emails what changed, nine checks of our own that a
 general SEO tool does not have, and concrete fix proposals that a human
 approves one diff at a time, and per-org metering with plan caps that refuse a
-run before it touches anybody's server, and a provisioning command that adds a
-customer without adding code.
+run before it touches anybody's server, a provisioning command that adds a
+customer without adding code, and caller authentication, so the service can
+finally be exposed to the people it is for.
 
 ## Status
 
@@ -25,6 +26,7 @@ customer without adding code.
 | 8. Proposals + approval diff | **done** (15 generators, 9 refusals) |
 | 9. Metering + caps + billing | **done** (4 plans, 6 metered kinds, no payment credential) |
 | 10. Second tenant, zero code changes | **done** (one command; a test proves no module names a tenant) |
+| 11. Caller auth | **done** (magic-link sessions + org API keys; no password anywhere) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -262,6 +264,79 @@ so both tenants carry different labels and get the same checks, and a test says
 so out loud rather than leaving the column looking like behaviour it does not
 have.
 
+## Who is calling
+
+Sign-in is a code emailed to the address on the account, spent once for a
+session token. There is no password in this codebase - no password column, no
+KDF to misconfigure, no reset flow to abuse, nothing to brute-force - and a
+test asserts that by what the code imports and what the schema stores rather
+than by looking for the word.
+
+```
+POST /auth/request-link   {"email": "..."}   -> 202, always
+POST /auth/exchange       {"code": "..."}    -> session token
+GET  /auth/whoami
+POST /auth/api-keys                          -> a key, secret shown once
+```
+
+Three rules hold the design together.
+
+**A session names a person; an API key names an org.** A caller resolved from a
+session carries a `user_id`; one resolved from a key carries `None`, because a
+key is minted by a person and then used by a machine, and the machine is not
+that person. So the approve and reject routes - which exist now, and did not
+before, for want of anybody to name - call `Caller.require_user()` and refuse a
+key with 403. Milestone 8 wrote down why: an approval recorded against someone
+who never saw the diff would make the audit trail a lie, which is worse than
+the gap it replaces. There is no `user_id` column on `api_keys` for a route to
+read a person out of.
+
+**Resolving a credential is admin work; everything after it is tenant work.** A
+bearer token arrives with no org attached - finding the org *is* the operation -
+so `app/auth.py` resolves it under `admin_session`, the same necessity
+`models.py` already recorded for looking a user up by email. From there it hands
+back a `Caller` and gets out of the way: minting, listing and revoking keys all
+run under `tenant_session`, so row-level security has the final say on them too.
+That boundary is why this is its own module rather than more functions in
+`app/repository.py`, which is the tenant-session module. No route takes an
+`org_id`, a `user_id` or an email as input - there is no parameter to tamper
+with.
+
+**What is stored is a hash, not the secret.** An OAuth refresh token is sealed
+with `app/crypto.py` because we have to replay it to Google. A sign-in code, a
+session token and an API key are only ever compared against what a caller
+presented, so a hash is enough - and a hash cannot be stolen back out of the
+database and used as a credential. The hash is a plain SHA-256, which would be
+wrong for a password and is right here: these secrets are 256 bits from the
+system CSPRNG, so there is no guessable structure for a slow hash to defend.
+Each row's primary key is the credential's public half, so a lookup is one
+indexed row and the comparison is constant-time against it.
+
+A failed authentication says one thing. Missing, malformed, unknown, wrong,
+expired, revoked, already spent: one exception, one message, 401. The
+distinctions are in our logs, where they help us, and not in the response,
+where they would only help somebody probing. `POST /auth/request-link` answers
+identically for an address with an account and one without, because an endpoint
+that can say "no such user" is an account enumerator with extra steps - a test
+compares the two responses rather than trusting the intent. The one deliberate
+exception is the burst limit, which answers 429: anyone who trips it has
+learned the address is real, and it is set far above what a person reaches by
+hand, because it is there to stop this service being used as a mailer and not
+to hide accounts.
+
+Session expiry is absolute and never extended. A sliding window would keep a
+stolen token alive for as long as the thief kept using it, which is the opposite
+of what an expiry is for; `last_seen_at` is recorded for the audit trail, not to
+buy more time.
+
+The emailed link is a code to paste, not a URL to click. A single-use token in a
+GET URL is spent by whichever mail scanner or link prefetcher reaches it first,
+and the customer is then told their own link is already used. Exchange is
+POST-only, with no GET equivalent; when a front end exists it becomes a page
+that posts the code, and the token still never travels in a URL. Nothing issues
+a cookie either: with no browser application there is no CSRF story to tell, so
+callers send `Authorization: Bearer <token>`.
+
 ## The scheduler and the digest
 
 `python -m app.worker` runs one pass and exits. No loop, no thread, no timer:
@@ -422,6 +497,7 @@ app/
   proposals.py      fix generators, the diff, and the refusals — applies nothing
   metering.py       the rate card, cap arithmetic and statements — charges nothing
   provisioning.py   `python -m app.provisioning` — create a tenant, verify nothing
+  auth.py           sign-in codes, sessions, API keys — stores hashes, not secrets
   email.py          Resend; an endpoint allowlist, not url_safety
   worker.py         `python -m app.worker` — one pass over every tenant
   models.py         SQLAlchemy models, tenant-scoped
@@ -499,6 +575,15 @@ customer's site, and `verified_fixed_at` is set only by the fingerprint
 reconciliation, from an audit that no longer finds the problem. A generator
 may put no word into a customer's page that the page did not already write,
 beyond a short boilerplate list and explicit `{{placeholders}}`.
+
+**A credential is stored as a hash.** Sign-in codes, session tokens and API
+keys are compared, never replayed, so nothing in the database can be turned
+back into a credential. Sealing is for secrets we must replay; hashing is for
+secrets we only verify.
+
+**An approval names a person.** A credential that names only an organisation
+cannot approve or reject a proposal, because the record would otherwise claim
+somebody acted who did not.
 
 **No code knows a tenant.** No module in `app/` or `engine_ext/` contains a
 customer's name, origin or id, and none branches on one. Tenant one is a row.

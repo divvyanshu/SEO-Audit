@@ -20,23 +20,29 @@ payment credential in this codebase and no code path that could use one; a
 statement is produced for a human to read. The field is there so that the day
 that changes, it changes visibly.
 
-**Why there are no proposal routes.** Milestone 8 generates fix proposals and
-records approvals, and an approval is a statement by a named user about a
-specific diff. Without authentication there is no named user, and an
-unauthenticated endpoint that took a user id would let anyone approve changes
-in any tenant's name - which is worse than the drive-by audit this file
-already disables, because the record would then be a lie rather than a gap.
-Approvals therefore go through `app.repository` until there is a login.
+**How a route gets an org.** Never from the request. Every authenticated route
+depends on `current_caller`, which resolves a bearer token to a
+`auth.Caller` and hands back the org that credential belongs to; the route
+then opens `tenant_session(caller.org_id)`. No route takes an `org_id`, a
+`user_id` or an email as input, so there is no parameter to tamper with - and
+even if one leaked in, the session is scoped to the caller's org and row-level
+security answers before this file does.
 
-**Why there is a Google callback route but no "connect" route.** Milestone 5
-added the OAuth flow, and only half of it can exist safely before
-authentication does. The callback is a browser redirect from Google: it cannot
-carry one of our sessions, and it does not need to, because `state` plus PKCE
-authenticate it and the org is read from the stored flow rather than from the
-request. Starting a flow is the opposite - it takes an org id, and an
-unauthenticated endpoint that accepts one would let anyone attach a Google
-account to any tenant. So until there is a login, flows are started from the
-operator side through `app.runner.begin_google_connection` and finished here.
+That is also why `GET /oauth/google/callback` stays unauthenticated. It is a
+browser redirect from Google and cannot carry one of our sessions; it does not
+need to, because `state` plus PKCE authenticate it and the org is read from the
+stored flow. Its sibling `POST /sites/{site_id}/google/connect` could not exist
+until there was a login, because starting a flow needs an org - it now takes
+that org from the caller rather than from the body.
+
+**Proposals, and the one thing an API key cannot do.** Milestone 8 recorded
+that an approval is a statement by a named user about a specific diff, and that
+without a login there was nobody to name. There is one now, so the approve and
+reject routes exist - and they call `Caller.require_user()`, which refuses an
+API key with 403. A key names an organisation; the machine using it is not the
+person who minted it. Recording that person as the approver of a diff they
+never saw would make the audit trail a lie, which is worse than the gap it
+replaces.
 """
 
 from __future__ import annotations
@@ -45,12 +51,14 @@ import logging
 import os
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException
+import uuid
+
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import metering, oauth, proposals, repository, runner
+from app import auth, metering, oauth, proposals, repository, runner
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
 from app.engine_loader import CHECKS, SECURITY_CHECKS, vendor_commit
@@ -127,6 +135,8 @@ def health() -> dict[str, Any]:
         "metered_kinds": len(metering.METERED_KINDS),
         "currency": metering.CURRENCY,
         "payments_configured": False,
+        "auth_required": True,
+        "session_ttl_days": int(auth.SESSION_TTL.total_seconds() // 86400),
     }
 
 
@@ -230,3 +240,391 @@ def post_audit(request: AuditRequest) -> AuditResponse:
         findings=[FindingOut(**f.as_dict()) for f in result.findings],
         not_checked=result.not_checked,
     )
+
+
+# ---------------------------------------------------------------------------
+# Authentication (spec SS12)
+# ---------------------------------------------------------------------------
+
+
+def current_caller(authorization: Optional[str] = Header(default=None)) -> auth.Caller:
+    """The dependency every authenticated route uses.
+
+    One answer for every way a credential can be unusable - missing,
+    malformed, unknown, wrong, expired, revoked, already spent: 401 with the
+    same body. The distinctions are in our logs, where they help us, and not in
+    the response, where they would only help somebody probing.
+    """
+    if not authorization:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "kind": "unauthenticated",
+                "message": "send Authorization: Bearer <token>",
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        return auth.authenticate(authorization)
+    except auth.InvalidCredential as exc:
+        logger.info("rejected a credential: %s", exc.reason)
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "kind": "unauthenticated",
+                "message": "invalid or expired credential",
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def _forbidden(exc: auth.NotPermitted) -> HTTPException:
+    return HTTPException(
+        status_code=403, detail={"kind": "not_permitted", "message": str(exc)}
+    )
+
+
+class LoginRequestBody(BaseModel):
+    email: str = Field(..., max_length=320)
+
+
+class ExchangeBody(BaseModel):
+    code: str = Field(..., max_length=512)
+
+
+class ApiKeyBody(BaseModel):
+    label: str = Field(default="", max_length=200)
+
+
+class DecisionBody(BaseModel):
+    note: Optional[str] = Field(default=None, max_length=2000)
+
+
+@app.post("/auth/request-link", status_code=202)
+def request_login_link(body: LoginRequestBody) -> dict[str, Any]:
+    """Email a sign-in code, if the address belongs to anybody.
+
+    Always 202 with the same body. An endpoint that answered differently for a
+    known and an unknown address would be an account enumerator, so this one
+    does not know how to say "no such user".
+    """
+    try:
+        auth.request_login(body.email)
+    except auth.RateLimited as exc:
+        # The one case that does answer differently, and knowingly: a prober
+        # who trips this has learned the address is real. It is here to stop
+        # this service being used as a mailer, not to hide accounts; the
+        # burst is far above what a person reaches by hand.
+        raise HTTPException(
+            status_code=429, detail={"kind": "rate_limited", "message": str(exc)}
+        )
+    except email_module.EmailError as exc:
+        logger.warning("could not send a sign-in code: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail={"kind": "email_failed", "message": "could not send the code"},
+        )
+    return {
+        "status": "accepted",
+        "message": (
+            "If that address has an account, a sign-in code is on its way. "
+            f"It expires in {int(auth.LOGIN_TOKEN_TTL.total_seconds() // 60)} minutes."
+        ),
+    }
+
+
+@app.post("/auth/exchange")
+def exchange_code(body: ExchangeBody) -> dict[str, Any]:
+    """Spend a sign-in code for a session token.
+
+    POST, and no GET equivalent: a single-use token in a URL is spent by
+    whichever mail scanner or link prefetcher reaches it first, and the
+    customer is then told their own link is used up.
+    """
+    try:
+        token, caller = auth.exchange_login_token(body.code)
+    except auth.InvalidCredential as exc:
+        logger.info("rejected a sign-in code: %s", exc.reason)
+        raise HTTPException(
+            status_code=401,
+            detail={"kind": "invalid_code", "message": "invalid or expired code"},
+        )
+    return {
+        "token": token,
+        "token_type": "Bearer",
+        "expires_at": caller.expires_at.isoformat() if caller.expires_at else None,
+        "caller": caller.describe(),
+    }
+
+
+@app.get("/auth/whoami")
+def whoami(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    return caller.describe()
+
+
+@app.post("/auth/logout")
+def logout(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    """Revoke this session. An API key cannot log out; it is revoked instead."""
+    return {"status": "signed_out" if auth.revoke_session(caller) else "nothing_to_do"}
+
+
+@app.post("/auth/api-keys", status_code=201)
+def create_api_key(
+    body: ApiKeyBody, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Mint a key for the caller's org. The secret is shown exactly once."""
+    try:
+        token, summary = auth.create_api_key(caller, label=body.label)
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    return {
+        "token": token,
+        "key": summary,
+        "note": (
+            "This is the only time the secret is shown. What we store is a "
+            "hash, so a lost key is replaced rather than recovered."
+        ),
+    }
+
+
+@app.get("/auth/api-keys")
+def list_api_keys(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    return {"keys": auth.list_api_keys(caller)}
+
+
+@app.delete("/auth/api-keys/{key_id}")
+def revoke_api_key(
+    key_id: str, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    try:
+        revoked = auth.revoke_api_key(caller, key_id)
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    if not revoked:
+        # Includes a key id belonging to another tenant, which never gets a
+        # different answer because the session is scoped before we look.
+        raise HTTPException(
+            status_code=404,
+            detail={"kind": "no_such_key", "message": "no live key with that id"},
+        )
+    return {"status": "revoked", "id": key_id}
+
+
+# ---------------------------------------------------------------------------
+# The caller's own org
+# ---------------------------------------------------------------------------
+
+
+@app.get("/me/sites")
+def my_sites(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    with tenant_session(caller.org_id) as session:
+        sites = repository.sites_of_org(session)
+        return {
+            "sites": [
+                {
+                    "id": str(site.id),
+                    "origin": site.origin,
+                    "verified": site.is_verified,
+                    "verify_method": site.verify_method,
+                    "verify_token": site.verify_token,
+                    "cadence": site.cadence,
+                    "pages_budget": site.pages_budget,
+                    "next_run_at": (
+                        site.next_run_at.isoformat() if site.next_run_at else None
+                    ),
+                    "last_run_at": (
+                        site.last_run_at.isoformat() if site.last_run_at else None
+                    ),
+                }
+                for site in sites
+            ]
+        }
+
+
+@app.get("/me/statement")
+def my_statement(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    """This period's usage, priced. Nothing here charges anybody."""
+    with tenant_session(caller.org_id) as session:
+        try:
+            statement = repository.statement_for_org(session, caller.org_id)
+        except metering.UnknownPlan as exc:
+            raise HTTPException(
+                status_code=500,
+                detail={"kind": "unknown_plan", "message": str(exc)},
+            )
+        usage = repository.usage_in_period(session)
+    return {
+        "period": statement.label,
+        "plan": statement.plan.name,
+        "currency": metering.CURRENCY,
+        "total_micros": statement.total_micros,
+        "total": metering.format_micros(statement.total_micros),
+        "lines": [
+            {
+                "label": line.label,
+                "quantity": str(line.quantity),
+                "amount_micros": line.amount_micros,
+                "amount": metering.format_micros(line.amount_micros),
+                "note": line.note,
+            }
+            for line in statement.lines
+        ],
+        "usage": {kind: str(value) for kind, value in sorted(usage.items())},
+        "rendered": statement.render(),
+        "payments_configured": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Proposals
+# ---------------------------------------------------------------------------
+
+
+def _proposal_out(row) -> dict[str, Any]:
+    return {
+        "id": str(row.id),
+        "site_id": str(row.site_id),
+        "check_id": row.check_id,
+        "url": row.url,
+        "kind": row.kind,
+        "locator": row.locator,
+        "rationale": row.rationale,
+        "diff": row.diff,
+        "placeholders": row.placeholders,
+        "status": row.status,
+        "decided_by": str(row.decided_by) if row.decided_by else None,
+        "decided_at": row.decided_at.isoformat() if row.decided_at else None,
+        "decided_note": row.decided_note,
+        "verified_fixed_at": (
+            row.verified_fixed_at.isoformat() if row.verified_fixed_at else None
+        ),
+    }
+
+
+def _site_or_404(session, site_id: uuid.UUID):
+    site = repository.get_site(session, site_id)
+    if site is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"kind": "no_such_site", "message": "no such site"},
+        )
+    return site
+
+
+@app.get("/sites/{site_id}/proposals")
+def site_proposals(
+    site_id: uuid.UUID,
+    status: Optional[str] = None,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        rows = repository.proposals_for_site(
+            session, site_id, status=status or None
+        )
+        return {"proposals": [_proposal_out(row) for row in rows]}
+
+
+def _decide(
+    proposal_id: uuid.UUID,
+    caller: auth.Caller,
+    body: DecisionBody,
+    *,
+    approve: bool,
+) -> dict[str, Any]:
+    verb = "approving a proposal" if approve else "rejecting a proposal"
+    try:
+        user_id = caller.require_user(verb)
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    with tenant_session(caller.org_id) as session:
+        row = repository.get_proposal(session, proposal_id)
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"kind": "no_such_proposal", "message": "no such proposal"},
+            )
+        decide = (
+            repository.approve_proposal if approve else repository.reject_proposal
+        )
+        try:
+            row = decide(session, row, user_id=user_id, note=body.note)
+        except repository.ProposalAlreadyDecided as exc:
+            # 409 and not 200: a second decision means two people are looking
+            # at different states of the same page, and quietly accepting it
+            # would hide that.
+            raise HTTPException(
+                status_code=409,
+                detail={"kind": "already_decided", "message": str(exc)},
+            )
+        out = _proposal_out(row)
+    return out
+
+
+@app.post("/proposals/{proposal_id}/approve")
+def approve_proposal(
+    proposal_id: uuid.UUID,
+    body: DecisionBody,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Record that this person approved this exact diff.
+
+    Changes nothing on the customer's site: it moves the diff into the
+    changeset they can export and apply themselves. Signed-in users only - see
+    the note at the top of this file about why an API key is refused here.
+    """
+    return _decide(proposal_id, caller, body, approve=True)
+
+
+@app.post("/proposals/{proposal_id}/reject")
+def reject_proposal(
+    proposal_id: uuid.UUID,
+    body: DecisionBody,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    return _decide(proposal_id, caller, body, approve=False)
+
+
+@app.get("/sites/{site_id}/changeset")
+def site_changeset(
+    site_id: uuid.UUID, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Everything approved and not yet observed as fixed."""
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        rows = repository.approved_changeset(session, site_id)
+        return {"changeset": [_proposal_out(row) for row in rows]}
+
+
+# ---------------------------------------------------------------------------
+# Connecting Search Console
+# ---------------------------------------------------------------------------
+
+
+@app.post("/sites/{site_id}/google/connect")
+def connect_google(
+    site_id: uuid.UUID, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Start a Google authorisation for one of the caller's sites.
+
+    The org comes from the credential, never from the request, which is what
+    makes this safe to expose at all: before there was a login, an endpoint
+    that accepted an org id would have let anybody attach their own Google
+    account to somebody else's tenant.
+    """
+    try:
+        caller.require_user("connecting a Google account")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    try:
+        with tenant_session(caller.org_id) as session:
+            _site_or_404(session, site_id)
+            url, state = runner.begin_google_connection(
+                session, org_id=caller.org_id, site_id=site_id
+            )
+    except oauth.OAuthConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"kind": "oauth_not_configured", "message": str(exc)},
+        )
+    return {"authorisation_url": url, "state": state}
