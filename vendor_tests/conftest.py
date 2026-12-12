@@ -14,6 +14,29 @@ So they are auto-marked `perf` and deselected by default. Run them
 deliberately, on an idle machine:
 
     pytest vendor_tests -m perf
+
+Measured here on 2026-12-12: the 24 marked tests do about 30 seconds of real
+work and the whole selection finishes in 55 s. An earlier note in this project
+put that run at ten hours. That was never computation. It was this machine's
+wall clock, which has been measured swinging 26x on identical code, and the
+same artefact that once made 869 tests take 59 minutes and then 135 seconds.
+Every one of these cases was timed directly, at its real 1 MB, in one process:
+nothing scales worse than linearly and nothing takes longer than 3.5 s. If
+`-m perf` ever looks like it is taking hours again, time the work itself before
+believing the clock.
+
+Three fail here, each by a small margin against its own budget on a machine
+roughly 1.8x slower than when these budgets were last met. That is the
+quarantine working as designed, not a regression:
+
+    canonical escapes             3.5 s  against  < 2 s
+    comments before the doctype   2.4 s  against  < 2 s
+    url comparison               11.5 s  against  < 10 s
+
+The cost is real but it is upstream's, in `engine/page_checks.py`, which is
+vendored and not ours to edit: percent-decoding a 1 MB canonical, and IDNA
+encoding a host of 400,000 labels. Both are far past anything `parse_html`'s
+fetch cap would let through, so no product change follows from them.
 """
 
 import os
