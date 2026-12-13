@@ -49,7 +49,9 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import uuid
 
@@ -59,6 +61,7 @@ from pydantic import BaseModel, Field, field_validator
 import engine_ext
 from app import email as email_module
 from app import auth, metering, oauth, proposals, repository, runner
+from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
 from app.engine_loader import CHECKS, SECURITY_CHECKS, vendor_commit
@@ -422,7 +425,7 @@ def my_sites(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
         return {
             "sites": [
                 {
-                    "id": str(site.id),
+                    "site_id": str(site.id),
                     "origin": site.origin,
                     "verified": site.is_verified,
                     "verify_method": site.verify_method,
@@ -628,3 +631,245 @@ def connect_google(
             detail={"kind": "oauth_not_configured", "message": str(exc)},
         )
     return {"authorisation_url": url, "state": state}
+
+
+# ---------------------------------------------------------------------------
+# Getting a site in, and proving you own it.
+# ---------------------------------------------------------------------------
+
+
+# A site's own origin is the only thing these checks ever fetch, but a caller
+# who could hammer the check would still be using us to make repeated requests
+# at somebody's server, so one check a minute per site is plenty.
+VERIFY_CHECK_COOLDOWN_SECONDS = 60
+
+
+class SiteBody(BaseModel):
+    """What it takes to register a site. Deliberately no `verified` field."""
+
+    origin: str = Field(..., max_length=2000)
+    vertical: str = Field(default="finance_in", max_length=60)
+    cadence: str = Field(default="weekly", max_length=20)
+    run_weekday: int = Field(default=1, ge=0, le=6)
+    run_hour: int = Field(default=6, ge=0, le=23)
+
+    @field_validator("origin")
+    @classmethod
+    def _a_real_origin(cls, value: str) -> str:
+        """An origin, spelled out in full, and nothing else.
+
+        `verification.host_of` is NOT the check to use here. It answers "what
+        host is this", for comparing two URLs, and to do that it is lenient:
+        it prepends a scheme when there is none, so it reads `not-a-url` as a
+        hostname and `ftp://example.in` as `example.in`. Both would be stored
+        happily and neither is a site. Validating is a different question from
+        comparing, so it gets its own rules:
+
+        a scheme we actually fetch, a hostname with a dot in it, no credentials
+        in the URL, and no path, query or fragment - an origin with a path is
+        somebody pasting the page they were looking at.
+        """
+        parts = urlsplit(value.strip())
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("origin must start with http:// or https://")
+        if not parts.hostname or "." not in parts.hostname:
+            raise ValueError("origin needs a hostname, such as https://example.in")
+        if parts.username or parts.password:
+            raise ValueError("origin must not carry credentials")
+        if parts.path.strip("/") or parts.query or parts.fragment:
+            raise ValueError("origin is a site, not a page: drop the path")
+        return f"{parts.scheme}://{parts.netloc}".rstrip("/").lower()
+
+    @field_validator("cadence")
+    @classmethod
+    def _a_known_cadence(cls, value: str) -> str:
+        if value not in scheduler.CADENCES:
+            raise ValueError(f"cadence must be one of {scheduler.CADENCES}")
+        return value
+
+
+class VerifyCheckBody(BaseModel):
+    """Which method to try. A method name, and nothing else, by design.
+
+    `verification.verify` takes `**io` - a DNS lookup, a fetcher, an HTML
+    string - so that tests can drive it without a network. If any of that were
+    reachable from a request body, a caller could verify a site by handing us
+    the answer. The route passes the method plus the site's own stored origin
+    and token, and nothing from here reaches `**io`.
+    """
+
+    method: str = Field(..., max_length=20)
+
+    @field_validator("method")
+    @classmethod
+    def _self_serve_only(cls, value: str) -> str:
+        if value not in verification.SELF_SERVE_METHODS:
+            raise ValueError(
+                f"method must be one of {verification.SELF_SERVE_METHODS}"
+            )
+        return value
+
+
+def _instructions_for(site) -> dict[str, Any]:
+    """Every self-serve method's instructions, for the site as it stands."""
+    return {
+        method: verification.instructions(site.origin, site.verify_token, method)
+        for method in verification.SELF_SERVE_METHODS
+    }
+
+
+def _verification_out(site) -> dict[str, Any]:
+    return {
+        "site_id": str(site.id),
+        "origin": site.origin,
+        "verified": site.verified_at is not None,
+        "verified_at": site.verified_at.isoformat() if site.verified_at else None,
+        "verify_method": site.verify_method,
+        "checked_at": (
+            site.verification_checked_at.isoformat()
+            if site.verification_checked_at
+            else None
+        ),
+        "error": site.verification_error,
+        "methods": _instructions_for(site),
+    }
+
+
+@app.post("/sites", status_code=201)
+def add_site(
+    body: SiteBody,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Register a site. Owner only, and a person rather than a key.
+
+    Adding a site is the one self-serve action that changes what the org is
+    billed for, so it needs the same kind of caller an approval needs: a named
+    user, in the owner role. An API key belongs to the org rather than to
+    anyone in it, and nobody should be able to grow the bill anonymously.
+
+    The site arrives unverified and therefore uncrawlable - `add_site` has no
+    argument that could say otherwise - so the response is the instructions for
+    proving ownership rather than a finished site.
+    """
+    try:
+        caller.require_user("adding a site")
+        caller.require_role(*auth.KEY_MANAGING_ROLES)
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        plan = repository.plan_for_org(session, caller.org_id)
+        try:
+            site = repository.add_site(
+                session,
+                org_id=caller.org_id,
+                origin=body.origin,
+                vertical=body.vertical,
+            )
+        except metering.CapExceeded as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "cap_exceeded",
+                    "message": exc.decision.reason,
+                    "limit": exc.decision.limit,
+                },
+            )
+        scheduler.apply_cadence(
+            session,
+            site,
+            cadence=body.cadence,
+            run_weekday=body.run_weekday,
+            run_hour=body.run_hour,
+            pages_budget=provisioning.default_pages_budget(
+                plan,
+                cadence=body.cadence,
+                sites=max(1, repository.site_count(session)),
+            ),
+        )
+        return {
+            "site_id": str(site.id),
+            "origin": site.origin,
+            "vertical": site.vertical,
+            "cadence": site.cadence,
+            "pages_budget": site.pages_budget,
+            "next_run_at": (
+                site.next_run_at.isoformat() if site.next_run_at else None
+            ),
+            "verified": False,
+            "methods": _instructions_for(site),
+        }
+
+
+@app.get("/sites/{site_id}/verification")
+def site_verification(
+    site_id: uuid.UUID,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Where this site stands, and what to publish to move it along."""
+    with tenant_session(caller.org_id) as session:
+        return _verification_out(_site_or_404(session, site_id))
+
+
+@app.post("/sites/{site_id}/verification/check")
+def check_verification(
+    site_id: uuid.UUID,
+    body: VerifyCheckBody,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Run one check now, against the real DNS or the real site.
+
+    A key may do this: re-checking is the sort of thing a deploy script should
+    be able to drive, it changes no money, and the most a caller learns is
+    whether their own token is published yet.
+
+    A failed check is an answer rather than an error, so this returns 200 with
+    `verified: false` - the detail belongs next to the instructions. The one
+    4xx is the cooldown.
+    """
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        last = site.verification_checked_at
+        if last is not None:
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            waited = (datetime.now(timezone.utc) - last).total_seconds()
+            if waited < VERIFY_CHECK_COOLDOWN_SECONDS:
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "kind": "too_soon",
+                        "message": "a check just ran for this site",
+                        "retry_after_seconds": int(
+                            VERIFY_CHECK_COOLDOWN_SECONDS - waited
+                        ),
+                    },
+                )
+        result = verification.verify(site.origin, site.verify_token, body.method)
+        repository.record_verification(session, site, result)
+        out = _verification_out(site)
+        out["detail"] = result.detail
+        return out
+
+
+@app.post("/sites/{site_id}/verification/rotate")
+def rotate_verification_token(
+    site_id: uuid.UUID,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Issue a fresh token. Owner only, because a token is a credential.
+
+    A site that is verified now stays verified until its next re-verification,
+    for the reason `repository.rotate_verify_token` gives: rotating should not
+    punish an owner by taking their crawl away the moment they ask.
+    """
+    try:
+        caller.require_user("rotating a verification token")
+        caller.require_role(*auth.KEY_MANAGING_ROLES)
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        repository.rotate_verify_token(session, site)
+        return _verification_out(site)

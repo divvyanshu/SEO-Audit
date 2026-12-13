@@ -1,6 +1,6 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 11** of the
+SEO agent for Indian financial-content sites. Through **milestone 12** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
@@ -27,6 +27,7 @@ finally be exposed to the people it is for.
 | 9. Metering + caps + billing | **done** (4 plans, 6 metered kinds, no payment credential) |
 | 10. Second tenant, zero code changes | **done** (one command; a test proves no module names a tenant) |
 | 11. Caller auth | **done** (magic-link sessions + org API keys; no password anywhere) |
+| 12. Self-serve site onboarding | **done** (add a site, prove you own it, no CLI) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -466,6 +467,33 @@ methods now work; the first three are checked against a per-site token:
 | `gsc` | connects the Google account that owns the property (see above) |
 
 A verification lasts 30 days and is re-checked from day 23.
+
+Since milestone 12 an owner drives all of this themselves:
+
+| Route | |
+|---|---|
+| `POST /sites` | register a site; returns the instructions, never a verified site |
+| `GET /sites/{id}/verification` | where it stands, and what to publish |
+| `POST /sites/{id}/verification/check` | run one check now, against real DNS or the real site |
+| `POST /sites/{id}/verification/rotate` | a fresh token, when one leaks |
+
+Adding a site and rotating a token need a signed-in **owner**: both change
+something an org is billed for or holds as a credential, and an API key names
+an organisation rather than a person. Reading the status and running a check
+accept a key, because re-checking is a thing a deploy script should be able to
+do and the most it reveals is whether your own token is published yet.
+
+`verification.verify` takes its DNS lookup and its fetcher as `**io` so tests
+can drive it without a network, and that is exactly the seam a request must not
+reach. `VerifyCheckBody` therefore carries a method name and nothing else, and
+the route passes the site's own stored origin and token. The test for this
+sends the site's **real** meta tag in the body and asserts the site stays
+unverified; an earlier version sent a wrong token, which fails on its own
+merits and so would have passed with the seam wide open.
+
+Creating an *organisation* is still `python -m app.provisioning`. Self-serve
+means an existing customer adding a site, not a stranger minting orgs: there is
+no payment gate to stand behind an open signup, so there is no open signup.
 
 The gate is a capability, not a flag. `verification.authorise(site)` either
 returns a `CrawlAuthorisation` or raises `SiteNotVerified`, and every crawl
