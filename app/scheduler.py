@@ -22,6 +22,16 @@ exponentially would punish a customer for their own billing and leave them
 waiting days after an upgrade. Nothing is fetched, and the owner is told once
 per billing period.
 
+**A run can be asked for, and that is a different fact from being due.**
+`apply_cadence` computes `next_run_at` from a site's settings.
+`request_run_now` does not touch it: it stamps `run_requested_at`, a column of
+its own, and the worker treats either as a reason to run. Writing "now" into
+`next_run_at` would have been fewer moving parts and quietly wrong, because a
+site paused with a stale timestamp and a site somebody asked for would then be
+the same row, and the claim query must be able to crawl one and never the
+other. A request does not change the cadence, so a site set to `off` can be
+audited on demand and goes back to never afterwards.
+
 **The clock is an argument.** Every function takes `now`, so cadence arithmetic
 is tested rather than hoped at - including the two cases that bite: a weekly
 run whose weekday is today but whose hour has passed, and a run that was missed
@@ -153,6 +163,24 @@ def apply_cadence(
             raise ValueError("pages_budget must be at least 1")
         site.pages_budget = pages_budget
     site.next_run_at = next_run_after(site, now=now)
+    session.flush()
+    return site
+
+
+def request_run_now(session: Session, site: Site, *, now: Optional[datetime] = None) -> Site:
+    """Make this site due, because its owner asked rather than because a slot came.
+
+    Deliberately the whole implementation. It does not crawl: a full audit
+    takes minutes and an HTTP request that holds a crawl open is a request that
+    times out half way through somebody's site. It makes the site due and the
+    worker, which already claims with `FOR UPDATE SKIP LOCKED`, picks it up on
+    its next pass - so an asked-for run and a scheduled one are the same code
+    path, and asking twice cannot produce two crawls.
+
+    The cadence is untouched. A site whose schedule is `off` can still be
+    audited on request, and goes back to never afterwards.
+    """
+    site.run_requested_at = _aware(now or _now())
     session.flush()
     return site
 

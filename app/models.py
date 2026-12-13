@@ -94,6 +94,13 @@ class Site(Base):
     # who turned scheduling off should not have it silently resume because a
     # default changed.
     cadence: Mapped[str] = mapped_column(Text, nullable=False, default="weekly")
+    # Set when an owner asks for a run instead of waiting for a slot, cleared
+    # once the worker has had its attempt. Separate from `next_run_at` so that
+    # "paused" and "asked for" can never be the same row state: see
+    # `repository.claim_due_sites`.
+    run_requested_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
     # Monday is 0, matching `datetime.weekday()`. Only read for weekly.
     run_weekday: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # The hour (UTC) to run at, so a thousand sites do not all wake at midnight.

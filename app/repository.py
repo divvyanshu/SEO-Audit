@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+from sqlalchemy import and_, or_
 from sqlalchemy import func as sa_func
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -847,9 +848,32 @@ def claim_due_sites(
     return list(
         session.scalars(
             select(Site)
-            .where(Site.cadence != "off")
-            .where(Site.next_run_at.is_not(None))
-            .where(Site.next_run_at <= moment)
+            .where(
+                # Two ways to be due, and they are deliberately separate facts.
+                #
+                # A schedule: a cadence that is on, and a slot that has come.
+                # The cadence test is not redundant with the NULL test - it is
+                # what stops a stale `next_run_at`, left behind by some future
+                # bug that pauses a site without clearing it, resuming a crawl
+                # of a site whose owner switched it off.
+                #
+                # Or somebody asked. That is `run_requested_at`, and it is its
+                # own column rather than a timestamp written into
+                # `next_run_at`, because overloading the schedule to mean "and
+                # also, sometimes, a request" is what would have made the
+                # paused case ambiguous.
+                or_(
+                    and_(
+                        Site.cadence != "off",
+                        Site.next_run_at.is_not(None),
+                        Site.next_run_at <= moment,
+                    ),
+                    and_(
+                        Site.run_requested_at.is_not(None),
+                        Site.run_requested_at <= moment,
+                    ),
+                )
+            )
             .order_by(Site.next_run_at)
             .limit(limit)
             .with_for_update(skip_locked=True)
@@ -875,6 +899,10 @@ def record_schedule_outcome(
     moment = now or _now()
     site.last_run_at = moment
     site.next_run_at = next_run_at
+    # Clear any request, or the site stays due for ever and one impatient
+    # click becomes a crawl loop against somebody's server. Cleared on failure
+    # too: the request has been honoured, whatever the outcome.
+    site.run_requested_at = None
     site.consecutive_failures = 0 if succeeded else (site.consecutive_failures or 0) + 1
     session.flush()
     return site
@@ -1427,4 +1455,65 @@ def statement_for_org(
         usage=usage_in_period(session, now=moment),
         period_start=start,
         period_end=end,
+    )
+
+
+def active_run(session: Session, site_id: uuid.UUID) -> Run | None:
+    """A run of this site that has not finished, if there is one.
+
+    What stops a second request queueing a second crawl of the same site. The
+    row lock in `claim_due_sites` stops two workers colliding; this stops one
+    impatient owner.
+    """
+    return session.scalars(
+        select(Run)
+        .where(Run.site_id == site_id)
+        .where(Run.status.in_(("queued", "running")))
+        .order_by(Run.started_at.desc().nullsfirst())
+        .limit(1)
+    ).first()
+
+
+def runs_for_site(
+    session: Session, site_id: uuid.UUID, *, limit: int = 20
+) -> list[Run]:
+    """Recent runs, newest first, with anything unfinished at the top.
+
+    `nullsfirst` because a queued run has no `started_at` yet and is the row
+    the owner is most likely asking about.
+    """
+    return list(
+        session.scalars(
+            select(Run)
+            .where(Run.site_id == site_id)
+            .order_by(Run.started_at.desc().nullsfirst())
+            .limit(limit)
+        ).all()
+    )
+
+
+def findings_for_site(
+    session: Session,
+    site_id: uuid.UUID,
+    *,
+    status: str | None = None,
+    severity: str | None = None,
+    limit: int = 500,
+) -> list[FindingState]:
+    """The lifecycle view of one site's findings.
+
+    `finding_state` rather than `findings`: a finding row is what one run saw,
+    while the state row is the fingerprint's history across runs, which is what
+    somebody asking "what is wrong with my site" actually means. Oldest first,
+    so a long-standing problem reads above one found this morning.
+    """
+    query = select(FindingState).where(FindingState.site_id == site_id)
+    if status is not None:
+        query = query.where(FindingState.status == status)
+    if severity is not None:
+        query = query.where(FindingState.severity == severity)
+    return list(
+        session.scalars(
+            query.order_by(FindingState.first_seen_at).limit(limit)
+        ).all()
     )

@@ -873,3 +873,201 @@ def rotate_verification_token(
         site = _site_or_404(session, site_id)
         repository.rotate_verify_token(session, site)
         return _verification_out(site)
+
+
+# ---------------------------------------------------------------------------
+# The results: what was found, what ran, and what the crawl actually saw.
+# ---------------------------------------------------------------------------
+
+
+def _run_out(run) -> dict[str, Any]:
+    return {
+        "run_id": str(run.id),
+        "kind": run.kind,
+        "status": run.status,
+        "trigger": run.trigger,
+        "pages_crawled": run.pages_crawled,
+        "pages_budget": run.pages_budget,
+        "started_at": run.started_at.isoformat() if run.started_at else None,
+        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "error": run.error,
+    }
+
+
+def _finding_out(state) -> dict[str, Any]:
+    return {
+        "fingerprint": state.fingerprint,
+        "check_id": state.check_id,
+        "url": state.url,
+        "severity": state.severity,
+        "status": state.status,
+        # Carried through rather than flattened into "problem". A heuristic
+        # check is a display or editorial judgement, not a ranking rule, and a
+        # caller that cannot tell the difference will present it as one.
+        "is_heuristic": state.is_heuristic,
+        "first_seen_at": state.first_seen_at.isoformat(),
+        "last_seen_at": state.last_seen_at.isoformat(),
+        "fixed_at": state.fixed_at.isoformat() if state.fixed_at else None,
+        "regressed_at": (
+            state.regressed_at.isoformat() if state.regressed_at else None
+        ),
+        "ignored": state.ignored_by is not None,
+        "ignore_reason": state.ignore_reason,
+    }
+
+
+@app.post("/sites/{site_id}/runs", status_code=202)
+def request_run(
+    site_id: uuid.UUID,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Ask for an audit now rather than at the next slot.
+
+    202, not 200: this queues work. The route makes the site due and returns;
+    the worker runs it. Holding an HTTP request open for a crawl of a few
+    hundred pages is how a request times out mid-crawl and leaves a half-run
+    behind, and the worker already has the claiming, the budget and the
+    failure handling.
+
+    A key may do this. It spends page allowance, but allowance is what the cap
+    is for, and re-auditing after a deploy is exactly what a key is for. The
+    three refusals are an unverified site, a run already in flight, and no
+    allowance left.
+    """
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+
+        try:
+            verification.authorise(site)
+        except verification.SiteNotVerified as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "not_verified",
+                    "message": str(exc),
+                    "hint": f"POST /sites/{site_id}/verification/check",
+                },
+            )
+
+        in_flight = repository.active_run(session, site_id)
+        if in_flight is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "run_in_progress",
+                    "message": "this site already has a run waiting or running",
+                    "run_id": str(in_flight.id),
+                },
+            )
+
+        decision = repository.cap_for_site_run(session, site, site.pages_budget)
+        if decision.refused:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "cap_exceeded",
+                    "message": decision.reason,
+                    "limit": decision.limit,
+                },
+            )
+
+        scheduler.request_run_now(session, site)
+        return {
+            "queued": True,
+            "site_id": str(site.id),
+            "requested_at": (
+                site.run_requested_at.isoformat() if site.run_requested_at else None
+            ),
+            "next_scheduled_at": (
+                site.next_run_at.isoformat() if site.next_run_at else None
+            ),
+            "pages_allowed": decision.allowed,
+            "note": "a worker picks this up on its next pass",
+        }
+
+
+@app.get("/sites/{site_id}/runs")
+def site_runs(
+    site_id: uuid.UUID,
+    limit: int = 20,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        rows = repository.runs_for_site(
+            session, site_id, limit=max(1, min(limit, 100))
+        )
+        return {"runs": [_run_out(row) for row in rows]}
+
+
+@app.get("/sites/{site_id}/findings")
+def site_findings(
+    site_id: uuid.UUID,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    limit: int = 500,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """What is wrong with this site, as a lifecycle rather than a snapshot.
+
+    These are `finding_state` rows: one per fingerprint, carrying when it was
+    first seen, when it was fixed and whether it came back. A caller wanting
+    "what changed this week" reads the dates; a caller wanting "what is wrong
+    now" passes `status=open`.
+    """
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        rows = repository.findings_for_site(
+            session,
+            site_id,
+            status=status or None,
+            severity=severity or None,
+            limit=max(1, min(limit, 1000)),
+        )
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row.status] = counts.get(row.status, 0) + 1
+        return {
+            "findings": [_finding_out(row) for row in rows],
+            "counts": counts,
+        }
+
+
+@app.get("/sites/{site_id}/inventory")
+def site_inventory(
+    site_id: uuid.UUID,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """What the last run saw, by URL shape - observed and audited kept apart.
+
+    The one place the service says out loud how much of a site it actually
+    looked at. `urls_seen` is how many URLs a pattern covers, `urls_audited`
+    how many of those were fetched, and `count_is_lower_bound` says the
+    discovery itself was truncated, so even `urls_seen` is a floor. Collapsing
+    these into one number would be the service inferring a site's size and
+    presenting it as measured.
+    """
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        run = repository.last_run(session, site_id)
+        if run is None:
+            return {"run_id": None, "patterns": [], "count_is_lower_bound": None}
+        patterns = repository.patterns_for_run(session, run.id)
+        return {
+            "run_id": str(run.id),
+            "ran_at": run.started_at.isoformat() if run.started_at else None,
+            "pages_crawled": run.pages_crawled,
+            "patterns": [
+                {
+                    "pattern": row.pattern,
+                    "urls_seen": row.urls_seen,
+                    "urls_audited": row.urls_audited,
+                    "count_is_lower_bound": row.count_is_lower_bound,
+                    "representative_url": row.representative_url,
+                }
+                for row in patterns
+            ],
+            "count_is_lower_bound": any(
+                row.count_is_lower_bound for row in patterns
+            ),
+        }

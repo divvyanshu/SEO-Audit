@@ -1,6 +1,6 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 12** of the
+SEO agent for Indian financial-content sites. Through **milestone 13** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
@@ -28,6 +28,7 @@ finally be exposed to the people it is for.
 | 10. Second tenant, zero code changes | **done** (one command; a test proves no module names a tenant) |
 | 11. Caller auth | **done** (magic-link sessions + org API keys; no password anywhere) |
 | 12. Self-serve site onboarding | **done** (add a site, prove you own it, no CLI) |
+| 13. The results surface | **done** (ask for a run; read runs, findings and inventory) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -337,6 +338,47 @@ POST-only, with no GET equivalent; when a front end exists it becomes a page
 that posts the code, and the token still never travels in a URL. Nothing issues
 a cookie either: with no browser application there is no CSRF story to tell, so
 callers send `Authorization: Bearer <token>`.
+
+## Seeing the results
+
+Milestone 13 gave the audit output a door. Before it, a customer could see
+*proposals* - but a proposal only exists where a generator exists, so every
+finding without one was invisible, and nothing showed that a run had happened
+at all.
+
+| Route | |
+|---|---|
+| `POST /sites/{id}/runs` | ask for an audit now; 202, because this queues work |
+| `GET /sites/{id}/runs` | recent runs, anything unfinished first |
+| `GET /sites/{id}/findings` | the lifecycle view, filterable by status and severity |
+| `GET /sites/{id}/inventory` | what the last run saw, by URL shape |
+
+**Asking for a run does not run it.** The route stamps the site and returns;
+the worker picks it up on its next pass. A crawl of a few hundred pages inside
+an HTTP request is a request that times out half way through somebody's site,
+and the worker already owns claiming, budgets and failure backoff - so an
+asked-for run and a scheduled one are the same code path. Three refusals: an
+unverified site, a run already in flight, and no page allowance left.
+
+**`run_requested_at` is a column rather than a timestamp in `next_run_at`.**
+The shorter version was written first and was wrong. `claim_due_sites` filters
+out sites whose cadence is `off`, which is what stops a stale `next_run_at` -
+left by some future bug that pauses a site without clearing it - resuming a
+crawl of a site whose owner switched it off. Writing "now" into `next_run_at`
+would have made "paused with a leftover timestamp" and "somebody asked for
+this one" the same row state, and the query has to crawl one and never the
+other. Both cases now have a test, and removing the cadence filter fails the
+paused one.
+
+A honoured request is cleared in `record_schedule_outcome`, on failure too.
+Leaving it set would turn one impatient click into a crawl loop.
+
+**The inventory is where "observed is not inferred" surfaces.** `urls_seen`,
+`urls_audited` and `count_is_lower_bound` are reported as three separate
+facts. Collapsing them into one number would be the service inferring how big a
+site is and presenting it as measured. `is_heuristic` survives to the API for
+the same reason: a display or editorial judgement must not reach a caller
+labelled simply as a problem.
 
 ## The scheduler and the digest
 
