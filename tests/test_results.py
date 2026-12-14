@@ -337,20 +337,31 @@ class TestReadingFindings:
     def test_the_status_filter_follows_the_lifecycle_not_the_latest_run(
         self, client, verified
     ):
-        """A finding a later run did not see is `fixed`, and stays listed.
+        """A finding a later look at the same page did not see is `fixed`.
 
-        This is the fingerprint lifecycle, not a quirk of the route: state
-        rows outlive the run that found them, which is the whole reason a
-        state table exists. A first draft of this test assumed nothing would
-        ever be `fixed` and asserted an empty list; the second audit below had
-        already marked the first finding fixed, because that run did not
-        report it. The filter was right and the test was wrong.
+        This is the fingerprint lifecycle, not a quirk of the route: state rows
+        outlive the run that found them, which is the whole reason a state
+        table exists.
+
+        Three drafts, and the history is the useful part. The first assumed
+        nothing would ever be `fixed` and asserted an empty list - wrong, as
+        the code then stood, because a page run reconciled the whole site and
+        the second audit had closed the first finding without looking at its
+        page. The second asserted exactly that behaviour. Then `persist_audit`
+        was scoped to the page it fetched, because closing a finding on a URL
+        nobody visited is inference from what was not observed - so the second
+        draft's premise went too.
+
+        Both audits now use the same slug. That keeps what this test is for -
+        the filter follows the stored state rather than the latest run - while
+        closing a finding the only way a page run legitimately can: by
+        re-fetching that page and not finding it.
         """
         _an_audit(verified["org_id"], verified["site_id"], slug="a")
         _an_audit(
             verified["org_id"],
             verified["site_id"],
-            slug="b",
+            slug="a",
             check="missing-canonical",
             now=NOW + dt.timedelta(minutes=1),
         )

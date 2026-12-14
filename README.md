@@ -342,6 +342,20 @@ that posts the code, and the token still never travels in a URL. Nothing issues
 a cookie either: with no browser application there is no CSRF story to tell, so
 callers send `Authorization: Bearer <token>`.
 
+## A run only speaks for what it fetched
+
+`reconcile_state` closes any finding the run did not see again, which for a
+whole-site run is deliberate — it is what lets one template fix close an
+entire URL shape, since a site run has an inventory and a sampling plan behind
+it. For a single page it would mean declaring every finding on every other URL
+fixed because one page did not mention them, which is inference from what was
+not observed. `persist_audit` therefore passes the page it fetched as
+`covered`, and a page run can close findings on that page and nowhere else.
+
+Latent rather than live when it was found: `POST /audit` is stateless, so
+nothing in the product persists a single-page audit yet. It is guarded and
+tested so whoever adds one does not have to rediscover it.
+
 ## Seeing the results
 
 Milestone 13 gave the audit output a door. Before it, a customer could see
@@ -383,6 +397,35 @@ site is and presenting it as measured. `is_heuristic` survives to the API for
 the same reason: a display or editorial judgement must not reach a caller
 labelled simply as a problem.
 
+## What mail you get
+
+| Route | |
+|---|---|
+| `GET /me/notifications` | what you receive |
+| `PATCH /me/notifications` | turn the weekly digest on or off, for yourself |
+
+Until invites existed, an org had one user and "every user" was the same thing
+as "the owner who signed up". Invites made that false: adding a colleague
+enrolled them in a weekly email they had not asked for and could not stop.
+`org_notification_recipients` now takes a `kind`, with no default, and the two
+kinds are different things:
+
+* **the weekly digest** is reading material, so it is subscribable;
+* **the account not working** — ownership that no longer verifies, an
+  allowance that has run out — goes to owners and cannot be turned off. A
+  member cannot fix DNS or change the plan, and an owner who muted these would
+  be muting the one class of mail they cannot afford to miss.
+
+The preference is per person and the route reads the caller's own id rather
+than taking one, so no request changes somebody else's mind about their own
+inbox — owners included. An owner who wants a colleague off the list removes
+them from the org, which is a different and visible act.
+
+**No one-click unsubscribe link.** That would be a credential in a query
+string, mailed in clear. Every recipient of the digest has an account by
+construction and can sign in with a code sent to the same address, so the mail
+says how to turn it off rather than carrying a key that does it.
+
 ## Retiring a site
 
 | Route | |
@@ -403,6 +446,15 @@ charge came from. Retiring stops the crawling, which is what "remove this
 site" nearly always means, and the history stays. Actual erasure is a question
 for an operator, not a button. Tests assert the usage events, runs and
 findings all survive, and that the findings stay readable afterwards.
+
+**Adding the same origin twice is refused.** Two rows for one site each get
+their own verification token, runs and finding history, so the same problem
+gets reported twice and fixing it closes one copy. Retiring a site freed the
+slot, which made re-adding look like the way back — the refusal points at the
+existing row and, when it is retired, at the restore. Uniqueness is per
+organisation and the check is RLS-scoped: an agency and its client can both
+track a site, neither can crawl it without proving ownership, and a global
+constraint would leak which origins other tenants hold.
 
 **A retired site is listed, not hidden.** A site that has quietly stopped
 being audited is exactly what an owner needs to see; filtering it out of

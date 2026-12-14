@@ -212,6 +212,100 @@ class TestHistoryAcrossRuns:
         # The cluster did grow - so the test is really exercising the case.
         assert patterns["/stocks/{slug}"] == len(grown)
 
+    def test_a_page_run_does_not_close_findings_on_other_pages(self, org):
+        """A one-page run speaks for one page.
+
+        `reconcile_state` closes anything the run did not see, which for a
+        whole-site run is what lets a template fix close a URL shape (the test
+        below). For a single page it would mean declaring every finding on
+        every other URL fixed because this page did not mention them -
+        inferring from what was not observed. `persist_audit` therefore passes
+        the page it fetched as `covered`.
+
+        Latent rather than live when it was found: nothing in the product
+        persists a single-page audit yet, since `POST /audit` is stateless.
+        It is guarded here so that whoever adds one does not have to rediscover
+        this.
+        """
+        from app.findings import AuditResult, Finding as EngineFinding, fingerprint
+
+        with tenant_session(org["org_id"]) as session:
+            first = repository.persist_site_audit(
+                session,
+                site_id=org["site_id"],
+                site_audit=_audit("https://a.example.in", budget=100),
+            )
+        assert first.new, "the site run should have found things"
+
+        # One page, clean, and not one the site run had findings on.
+        url = "https://a.example.in/about"
+        with tenant_session(org["org_id"]) as session:
+            delta = repository.persist_audit(
+                session,
+                site_id=org["site_id"],
+                result=AuditResult(
+                    url=url,
+                    final_url=url,
+                    status_code=200,
+                    findings=[],
+                    facts={},
+                    checks_run=1,
+                ),
+            )
+            url_of = {
+                f.fingerprint: f.url
+                for f in session.scalars(select(FindingState)).all()
+            }
+
+        # Not "nothing closed" - `/about` is a page of the fixture site and the
+        # site run did find things on it, so a clean re-audit of that page
+        # closing them is exactly right. The invariant is narrower and the one
+        # that matters: everything this run closed is on the page it fetched.
+        assert delta.fixed, "the clean re-audit should have closed this page"
+        assert {url_of[fp] for fp in delta.fixed} == {url}
+        elsewhere = {fp for fp in first.new if url_of.get(fp) != url}
+        assert elsewhere, "the site run should have found things on other pages too"
+        assert not (elsewhere & set(delta.fixed))
+
+    def test_a_page_run_still_closes_what_it_did_look_at(self, org):
+        """The other half: scoped is not the same as inert."""
+        from app.findings import AuditResult, Finding as EngineFinding, fingerprint
+
+        url = "https://a.example.in/about"
+        fp = fingerprint("missing-meta-description", url, None)
+        dirty = AuditResult(
+            url=url,
+            final_url=url,
+            status_code=200,
+            findings=[
+                EngineFinding(
+                    check_id="missing-meta-description",
+                    severity="medium",
+                    message="No meta description.",
+                    url=url,
+                    evidence=None,
+                    count=None,
+                    is_heuristic=False,
+                    source="engine",
+                    fingerprint=fp,
+                )
+            ],
+            facts={},
+            checks_run=1,
+        )
+        clean = AuditResult(
+            url=url, final_url=url, status_code=200, findings=[],
+            facts={}, checks_run=1,
+        )
+
+        with tenant_session(org["org_id"]) as session:
+            repository.persist_audit(session, site_id=org["site_id"], result=dirty)
+        with tenant_session(org["org_id"]) as session:
+            delta = repository.persist_audit(
+                session, site_id=org["site_id"], result=clean
+            )
+        assert fp in delta.fixed
+
     def test_fixing_the_template_clears_findings_for_the_whole_shape(self, org):
         """Fix the template once, and the shape's findings close."""
         with tenant_session(org["org_id"]) as session:

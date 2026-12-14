@@ -432,6 +432,90 @@ class TestTheSlot:
         assert response.json()["status"] == "not_archived"
 
 
+class TestAddingTheSameSiteTwice:
+    """Two rows for one site are not a harmless duplicate.
+
+    Each gets its own verification token, runs and finding history, so the same
+    problem is reported twice and fixing it closes one copy. Retiring a site
+    freed the slot, which made adding it again look like the obvious way back -
+    and that produced a second history rather than restoring the first.
+    """
+
+    def test_adding_a_live_site_again_is_refused(self, client, owner):
+        response = client.post(
+            "/sites",
+            json={"origin": "https://one.example.in"},
+            headers=_auth(owner["token"]),
+        )
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert detail["kind"] == "duplicate_origin"
+        assert detail["archived"] is False
+        assert detail["site_id"] == str(owner["site_id"])
+
+    def test_adding_a_retired_site_again_points_at_the_restore(self, client, owner):
+        client.post(f"/sites/{owner['site_id']}/archive", headers=_auth(owner["token"]))
+        response = client.post(
+            "/sites",
+            json={"origin": "https://one.example.in"},
+            headers=_auth(owner["token"]),
+        )
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert detail["archived"] is True
+        assert detail["hint"] == f"POST /sites/{owner['site_id']}/restore"
+
+        # And the hint is not decoration.
+        assert client.post(
+            detail["hint"].split(" ", 1)[1], headers=_auth(owner["token"])
+        ).status_code == 200
+
+    def test_only_one_row_exists_either_way(self, client, owner):
+        client.post(f"/sites/{owner['site_id']}/archive", headers=_auth(owner["token"]))
+        client.post(
+            "/sites",
+            json={"origin": "https://one.example.in"},
+            headers=_auth(owner["token"]),
+        )
+        with tenant_session(owner["org_id"]) as session:
+            rows = session.scalars(
+                select(Site).where(Site.origin == "https://one.example.in")
+            ).all()
+        assert len(rows) == 1
+
+    @pytest.mark.parametrize(
+        "origin",
+        ["https://one.example.in/", "HTTPS://ONE.EXAMPLE.IN", "https://one.example.in"],
+    )
+    def test_it_sees_through_spelling(self, client, owner, origin):
+        response = client.post(
+            "/sites", json={"origin": origin}, headers=_auth(owner["token"])
+        )
+        assert response.status_code == 409
+
+    def test_another_org_may_still_add_that_origin(self, client, owner):
+        """Uniqueness is per organisation, and the check is RLS-scoped.
+
+        Deliberate: an agency and its client can both track the same site, and
+        neither can crawl it without proving ownership anyway. A global
+        constraint would also leak which origins other tenants hold.
+        """
+        other = provisioning.provision_tenant(
+            name="Tenant Two",
+            owner_email="owner@two.example.in",
+            plan="growth",
+            origins=(),
+            now=NOW,
+        )
+        token, _ = _sign_in("owner@two.example.in")
+        response = client.post(
+            "/sites",
+            json={"origin": "https://one.example.in"},
+            headers=_auth(token),
+        )
+        assert response.status_code == 201
+
+
 class TestTenancy:
     def test_another_orgs_site_cannot_be_retired(self, client, owner):
         other = provisioning.provision_tenant(

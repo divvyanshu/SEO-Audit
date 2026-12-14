@@ -146,7 +146,13 @@ def record_findings(
     session.flush()
 
 
-def reconcile_state(session: Session, run: Run, *, now: datetime | None = None) -> RunDelta:
+def reconcile_state(
+    session: Session,
+    run: Run,
+    *,
+    covered: "set[str] | None" = None,
+    now: datetime | None = None,
+) -> RunDelta:
     """Diff this run's fingerprints against the site's known state.
 
     Transitions:
@@ -167,6 +173,21 @@ def reconcile_state(session: Session, run: Run, *, now: datetime | None = None) 
     `ignored` deliberately survives both directions. A tenant who dismissed a
     finding has made a judgement, and silently reopening it on the next run
     would train them to ignore the whole report.
+
+    `covered` limits which findings this run is allowed to close, and exists
+    for runs that looked at part of a site. Without it, "not seen this run"
+    means "fixed" across the whole site - which is right for a site run and
+    wrong for a one-page one, where it would declare every finding on every
+    other URL fixed because a single page did not mention them. That is
+    inferring from what was not observed, and the inventory counts elsewhere
+    in this file exist precisely to avoid it.
+
+    A site run passes nothing, deliberately. Its reconciliation closes
+    findings on pages the sample never revisited, which is the product
+    decision that lets one template fix close a whole URL shape - see
+    `test_fixing_the_template_clears_findings_for_the_whole_shape`. The
+    difference is that a site run has an inventory and a sampling plan behind
+    it, so it can speak for a shape; a page run speaks for one page.
     """
     moment = now or _now()
     delta = RunDelta(run_id=run.id)
@@ -225,6 +246,10 @@ def reconcile_state(session: Session, run: Run, *, now: datetime | None = None) 
     for fingerprint, state in existing.items():
         if fingerprint in seen or state.status in {"fixed", "ignored"}:
             continue
+        if covered is not None and state.url not in covered:
+            # Nobody looked at this URL in this run, so this run has nothing
+            # to say about it. It stays exactly as it was.
+            continue
         state.status = "fixed"
         state.fixed_at = moment
         delta.fixed.append(fingerprint)
@@ -282,12 +307,22 @@ def persist_audit(
     trigger: str = "user",
     now: datetime | None = None,
 ) -> RunDelta:
-    """Start a run, record one page, reconcile, finish. One transaction."""
+    """Start a run, record one page, reconcile, finish. One transaction.
+
+    The reconciliation is scoped to the page this run actually fetched. A
+    single-page run that closed findings site-wide would be claiming that
+    everything it did not look at has been fixed.
+    """
     run = start_run(session, site_id=site_id, kind=kind, trigger=trigger, now=now)
     record_findings(session, run, result)
     record_usage(session, kind="page_audited", quantity=1, run=run, now=now)
     record_proposals(session, run, proposals.propose_all(result), now=now)
-    delta = reconcile_state(session, run, now=now)
+    delta = reconcile_state(
+        session,
+        run,
+        covered={u for u in (result.url, result.final_url) if u},
+        now=now,
+    )
     finish_run(session, run, now=now)
     return delta
 
@@ -443,14 +478,31 @@ def add_site(
     Raises `metering.CapExceeded` when the org is already at its plan's site
     limit. Enforced here rather than in a route because this is the only way a
     site gets created: a cap that lives in one of two callers is a cap.
+
+    Raises `DuplicateOrigin` when this org already has that origin. Two rows
+    for one site are not a harmless duplicate: each gets its own verification
+    token, its own runs and its own finding history, so the same problem is
+    reported twice and fixing it closes one copy. The archived case is the one
+    that made this reachable - retiring a site frees the slot, so adding it
+    again looked like the obvious way back, and silently produced a second
+    history instead of restoring the first.
     """
     decision = cap_for_new_site(session, org_id)
     if decision.refused:
         raise metering.CapExceeded(decision)
 
+    normalised = origin.rstrip("/")
+    existing = session.scalars(
+        select(Site).where(Site.origin == normalised)
+    ).first()
+    if existing is not None:
+        raise DuplicateOrigin(
+            normalised, site_id=existing.id, archived=existing.is_archived
+        )
+
     site = Site(
         org_id=org_id,
-        origin=origin.rstrip("/"),
+        origin=normalised,
         verify_token=verification.new_token(),
         vertical=vertical,
     )
@@ -1116,16 +1168,67 @@ def notifications_for(
     return list(session.scalars(query).all())
 
 
-def org_notification_recipients(session: Session) -> list[str]:
-    """Who gets this org's mail. Every user, for now.
+NOTIFICATION_KINDS = ("digest", "account")
 
-    Per-user preferences are a later concern; what matters here is that the
-    list comes from the database under RLS rather than from a caller, so there
-    is no path by which one tenant's digest is addressed to another's user.
+
+def org_notification_recipients(session: Session, *, kind: str) -> list[str]:
+    """Who gets this org's mail, for one kind of mail.
+
+    `kind` has no default on purpose. This used to return every user for
+    everything, with a docstring calling per-user preferences a later concern -
+    which was true while an org had exactly one user, the owner who signed up.
+    Invites made it false: adding a colleague enrolled them in a weekly email
+    they had not asked for and could not stop.
+
+    * `digest` - the weekly report, to everybody who has not unsubscribed.
+    * `account` - ownership that no longer verifies, an allowance that has run
+      out. Owners only, and not subscribable. These are not reading material;
+      they are the account not working, and somebody has to be told. A member
+      who reviews content cannot fix DNS or change the plan, so sending it to
+      them is noise, and letting an owner mute it would hide the one class of
+      mail they cannot afford to miss.
+
+    The list still comes from the database under RLS rather than from a
+    caller, so there is no path by which one tenant's mail is addressed to
+    another's user.
     """
     from app.models import User
 
-    return list(session.scalars(select(User.email).order_by(User.email)).all())
+    if kind not in NOTIFICATION_KINDS:
+        raise ValueError(f"kind must be one of {NOTIFICATION_KINDS}, not {kind!r}")
+
+    query = select(User.email).order_by(User.email)
+    if kind == "digest":
+        query = query.where(User.digest_unsubscribed_at.is_(None))
+    else:
+        query = query.where(User.role == "owner")
+    return list(session.scalars(query).all())
+
+
+def set_digest_preference(
+    session: Session,
+    user_id: uuid.UUID,
+    *,
+    wants_digest: bool,
+    now: datetime | None = None,
+) -> bool:
+    """Turn the weekly digest on or off for one person. Returns what it now is.
+
+    Scoped to the caller's own row by the route, not by this function: nobody
+    gets to change somebody else's mind about their own inbox, owner included.
+    """
+    from app.models import User
+
+    user = session.get(User, user_id)
+    if user is None:
+        raise NoSuchMemberRow(str(user_id))
+    user.digest_unsubscribed_at = None if wants_digest else (now or _now())
+    session.flush()
+    return user.wants_digest
+
+
+class NoSuchMemberRow(Exception):
+    """No user row with that id in this org."""
 
 
 # ---------------------------------------------------------------------------
@@ -1601,6 +1704,16 @@ def findings_for_site(
 # run sees it again nor marked fixed when one does not. What was missing was
 # any way to make the decision in the first place.
 # ---------------------------------------------------------------------------
+
+
+class DuplicateOrigin(Exception):
+    """This org already has a site for that origin, live or retired."""
+
+    def __init__(self, origin: str, *, site_id: uuid.UUID, archived: bool) -> None:
+        super().__init__(origin)
+        self.origin = origin
+        self.site_id = site_id
+        self.archived = archived
 
 
 class NoSuchFinding(Exception):

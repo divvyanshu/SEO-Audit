@@ -63,6 +63,22 @@ class User(Base):
     )
     email: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     role: Mapped[str] = mapped_column(Text, nullable=False, default="owner")
+
+    # Set when this person asks to stop receiving the weekly digest. Nobody
+    # here chose to be here: an owner invited them, which is reason enough for
+    # the first email and not reason enough for every one after it.
+    #
+    # Only the digest. Mail about the account being broken - ownership that no
+    # longer verifies, an allowance that has run out - goes to owners and is
+    # not subscribable, because those are facts about the account rather than
+    # a report somebody reads for interest.
+    digest_unsubscribed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    @property
+    def wants_digest(self) -> bool:
+        return self.digest_unsubscribed_at is None
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

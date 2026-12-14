@@ -64,7 +64,7 @@ from app import auth, metering, oauth, proposals, repository, runner
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
-from app.models import Site
+from app.models import Site, User
 from app.engine_loader import CHECKS, SECURITY_CHECKS, vendor_commit
 
 logging.basicConfig(level=logging.INFO)
@@ -783,6 +783,29 @@ def add_site(
                     "limit": exc.decision.limit,
                 },
             )
+        except repository.DuplicateOrigin as exc:
+            # Points at the row that already exists, because the useful next
+            # move differs: a retired site wants restoring, a live one is
+            # already there and the caller has probably lost track of it.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "duplicate_origin",
+                    "message": (
+                        "this organisation already has a retired site for that "
+                        "origin; restore it instead of adding a second one"
+                        if exc.archived
+                        else "this organisation already has that site"
+                    ),
+                    "site_id": str(exc.site_id),
+                    "archived": exc.archived,
+                    "hint": (
+                        f"POST /sites/{exc.site_id}/restore"
+                        if exc.archived
+                        else f"GET /sites/{exc.site_id}/findings"
+                    ),
+                },
+            )
         scheduler.apply_cadence(
             session,
             site,
@@ -1451,3 +1474,59 @@ def _site_settings_out(site: Site) -> dict[str, Any]:
         "next_run_at": site.next_run_at.isoformat() if site.next_run_at else None,
         "archived_at": site.archived_at.isoformat() if site.archived_at else None,
     }
+
+
+# ---------------------------------------------------------------------------
+# What mail you get.
+# ---------------------------------------------------------------------------
+
+
+class NotificationsBody(BaseModel):
+    digest: bool
+
+
+@app.get("/me/notifications")
+def my_notifications(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    """What mail this caller gets. A key has no inbox, so it has no answer."""
+    try:
+        user_id = caller.require_user("reading notification settings")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    with tenant_session(caller.org_id) as session:
+        user = session.get(User, user_id)
+        if user is None:  # pragma: no cover - a live session implies a row
+            raise HTTPException(status_code=404, detail={"kind": "no_such_member"})
+        return {
+            "digest": user.wants_digest,
+            "account": True,
+            "note": (
+                "Mail about the account itself - ownership that stopped "
+                "verifying, an allowance that ran out - goes to owners and "
+                "cannot be turned off."
+            ),
+        }
+
+
+@app.patch("/me/notifications")
+def update_my_notifications(
+    body: NotificationsBody, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Turn the weekly digest on or off, for yourself only.
+
+    Yourself only, owners included: the route reads the caller's own id rather
+    than taking one, so there is no request that changes somebody else's mind
+    about their own inbox. An owner who wants a colleague to stop receiving it
+    can remove them from the org, which is a different and visible act.
+    """
+    try:
+        user_id = caller.require_user("changing notification settings")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    with tenant_session(caller.org_id) as session:
+        try:
+            wants = repository.set_digest_preference(
+                session, user_id, wants_digest=body.digest
+            )
+        except repository.NoSuchMemberRow:  # pragma: no cover
+            raise HTTPException(status_code=404, detail={"kind": "no_such_member"})
+        return {"digest": wants, "account": True}

@@ -341,6 +341,8 @@ def render_text(digest: SiteDigest) -> str:
             "The site could not be fully enumerated, so page counts are "
             "lower bounds rather than totals."
         )
+    out.append("")
+    out.append(UNSUBSCRIBE_NOTE)
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -416,6 +418,18 @@ def render_html(digest: SiteDigest) -> str:
 # ---------------------------------------------------------------------------
 
 
+# Said in the mail itself, because somebody who was added by a colleague needs
+# to know how to stop it without asking that colleague. There is no one-click
+# link on purpose: an unauthenticated unsubscribe URL is a credential in a
+# query string, mailed in clear, and every recipient of this already has an
+# account they can sign in to with a code sent to this same address.
+UNSUBSCRIBE_NOTE = (
+    "You get this because you are on this account's team. To stop these "
+    "weekly reports, sign in and turn them off under notifications; mail "
+    "about the account itself still reaches the owners."
+)
+
+
 def digest_dedupe_key(site: Site, moment: datetime) -> str:
     """One digest per site per cadence period.
 
@@ -451,7 +465,7 @@ def send_site_digest(
         logger.info("no digest for %s: nothing changed", site.origin)
         return None
 
-    recipients = repository.org_notification_recipients(session)
+    recipients = repository.org_notification_recipients(session, kind="digest")
     if not recipients:
         logger.warning("no recipients for org of %s", site.origin)
         return None
@@ -531,7 +545,7 @@ def send_verification_failed(
 ) -> Optional[uuid.UUID]:
     """Tell the owner their verification broke. At most one a day per site."""
     moment = now or _now()
-    recipients = repository.org_notification_recipients(session)
+    recipients = repository.org_notification_recipients(session, kind="account")
     if not recipients:
         return None
 
@@ -618,7 +632,7 @@ def send_cap_reached(
     sending it ten times would be the service shouting about its own billing.
     """
     moment = now or _now()
-    recipients = repository.org_notification_recipients(session)
+    recipients = repository.org_notification_recipients(session, kind="account")
     if not recipients:
         return None
 
