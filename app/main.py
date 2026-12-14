@@ -911,7 +911,10 @@ def _finding_out(state) -> dict[str, Any]:
         "regressed_at": (
             state.regressed_at.isoformat() if state.regressed_at else None
         ),
-        "ignored": state.ignored_by is not None,
+        # From the status, which is what the lifecycle and the digest both
+        # read. Milestone 13 derived this from `ignored_by` instead, which is
+        # the author of the decision rather than the decision.
+        "ignored": state.status == "ignored",
         "ignore_reason": state.ignore_reason,
     }
 
@@ -1071,3 +1074,97 @@ def site_inventory(
                 row.count_is_lower_bound for row in patterns
             ),
         }
+
+
+# ---------------------------------------------------------------------------
+# Answering a finding.
+# ---------------------------------------------------------------------------
+
+
+class IgnoreBody(BaseModel):
+    """Why this finding is being dismissed. The reason is not optional.
+
+    A dismissal with no reason is indistinguishable six months later from a
+    finding nobody looked at, and these checks are read by whoever inherits the
+    site next. Making the field required costs one sentence and is the only
+    thing that makes `ignore_reason` worth storing.
+    """
+
+    reason: str = Field(..., min_length=3, max_length=2000)
+
+    @field_validator("reason")
+    @classmethod
+    def _not_just_whitespace(cls, value: str) -> str:
+        """`min_length` counts characters, and three spaces are three of them."""
+        stripped = value.strip()
+        if len(stripped) < 3:
+            raise ValueError("give a reason: a few words on why this is fine")
+        return stripped
+
+
+def _finding_decision(
+    site_id: uuid.UUID,
+    fingerprint: str,
+    caller: auth.Caller,
+    *,
+    ignore: bool,
+    reason: str = "",
+) -> dict[str, Any]:
+    verb = "ignoring a finding" if ignore else "restoring a finding"
+    try:
+        user_id = caller.require_user(verb)
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        try:
+            if ignore:
+                state = repository.ignore_finding(
+                    session, site_id, fingerprint, user_id=user_id, reason=reason
+                )
+            else:
+                state = repository.unignore_finding(session, site_id, fingerprint)
+        except repository.NoSuchFinding:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "kind": "no_such_finding",
+                    "message": "no finding with that fingerprint on this site",
+                },
+            )
+        return _finding_out(state)
+
+
+@app.post("/sites/{site_id}/findings/{fingerprint}/ignore")
+def ignore_finding(
+    site_id: uuid.UUID,
+    fingerprint: str,
+    body: IgnoreBody,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Dismiss a finding, with a reason, as a named person.
+
+    The same rule as an approval, for the same reason: this is a judgement
+    about somebody's site, and an API key names an organisation rather than
+    anyone in it. A dismissal nobody can be asked about is not a review.
+
+    Any role may do it. Reviewing content is the job a member is for; it is
+    adding sites and minting credentials that the owner keeps.
+
+    Nothing is deleted. The check keeps running and later runs keep recording
+    it; what stops is the weekly email raising it.
+    """
+    return _finding_decision(
+        site_id, fingerprint, caller, ignore=True, reason=body.reason
+    )
+
+
+@app.post("/sites/{site_id}/findings/{fingerprint}/unignore")
+def unignore_finding(
+    site_id: uuid.UUID,
+    fingerprint: str,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Put it back in the report. Returns to `open`; the next run reconciles it."""
+    return _finding_decision(site_id, fingerprint, caller, ignore=False)

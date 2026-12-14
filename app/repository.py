@@ -1517,3 +1517,86 @@ def findings_for_site(
             query.order_by(FindingState.first_seen_at).limit(limit)
         ).all()
     )
+
+
+# ---------------------------------------------------------------------------
+# The human-review loop.
+#
+# `status == "ignored"` is the state; `ignored_by` and `ignore_reason` are who
+# decided and why. All three are written together here, and this is the only
+# place that writes any of them, because a dismissal with no author is not a
+# judgement - it is a finding that went quiet and nobody can say why.
+#
+# `reconcile_state` already protects the decision in both directions, with its
+# reasoning written down: an ignored finding is neither reopened when a later
+# run sees it again nor marked fixed when one does not. What was missing was
+# any way to make the decision in the first place.
+# ---------------------------------------------------------------------------
+
+
+class NoSuchFinding(Exception):
+    """No finding with that fingerprint on that site."""
+
+
+def _state_or_raise(
+    session: Session, site_id: uuid.UUID, fingerprint: str
+) -> FindingState:
+    state = session.scalars(
+        select(FindingState)
+        .where(FindingState.site_id == site_id)
+        .where(FindingState.fingerprint == fingerprint)
+    ).first()
+    if state is None:
+        raise NoSuchFinding(fingerprint)
+    return state
+
+
+def ignore_finding(
+    session: Session,
+    site_id: uuid.UUID,
+    fingerprint: str,
+    *,
+    user_id: uuid.UUID,
+    reason: str,
+    now: datetime | None = None,
+) -> FindingState:
+    """Dismiss a finding, on the record.
+
+    Nothing is deleted. The check keeps running, later runs keep recording the
+    `findings` row, and the evidence stays exactly where it was - what changes
+    is that the weekly email stops raising it. A tool that cannot be told "we
+    looked, and this one is fine" is a tool whose report gets skimmed, and the
+    vertical checks in particular are flags for a human to review rather than
+    verdicts, so clearing one is part of the design rather than a concession.
+    """
+    state = _state_or_raise(session, site_id, fingerprint)
+    state.status = "ignored"
+    state.ignored_by = user_id
+    state.ignore_reason = reason
+    session.flush()
+    return state
+
+
+def unignore_finding(
+    session: Session,
+    site_id: uuid.UUID,
+    fingerprint: str,
+    *,
+    now: datetime | None = None,
+) -> FindingState:
+    """Put a dismissed finding back in the report.
+
+    It comes back as `open`, which is what it was when it was dismissed, and
+    the next run reconciles it properly: still there and it stays open, gone
+    and it is marked fixed. The alternative - storing the lifecycle the row
+    would have had while it was ignored - means maintaining a shadow state
+    nobody reads, to save being briefly wrong about one finding for one run.
+    """
+    state = _state_or_raise(session, site_id, fingerprint)
+    if state.status != "ignored":
+        return state
+    state.status = "open"
+    state.ignored_by = None
+    state.ignore_reason = None
+    session.flush()
+    return state

@@ -1,6 +1,6 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 13** of the
+SEO agent for Indian financial-content sites. Through **milestone 14** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
@@ -29,6 +29,7 @@ finally be exposed to the people it is for.
 | 11. Caller auth | **done** (magic-link sessions + org API keys; no password anywhere) |
 | 12. Self-serve site onboarding | **done** (add a site, prove you own it, no CLI) |
 | 13. The results surface | **done** (ask for a run; read runs, findings and inventory) |
+| 14. The human-review loop | **done** (dismiss a finding with a reason, and put it back) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -379,6 +380,47 @@ facts. Collapsing them into one number would be the service inferring how big a
 site is and presenting it as measured. `is_heuristic` survives to the API for
 the same reason: a display or editorial judgement must not reach a caller
 labelled simply as a problem.
+
+## Answering a finding
+
+Milestone 13 let a customer see findings. Milestone 14 lets them answer one.
+
+| Route | |
+|---|---|
+| `POST /sites/{id}/findings/{fingerprint}/ignore` | dismiss it, with a reason |
+| `POST /sites/{id}/findings/{fingerprint}/unignore` | put it back in the report |
+
+This matters most for the vertical checks, which are flags for a human to
+review rather than verdicts. A flag that cannot be cleared is noise the weekly
+email re-sends for ever, and a report that cries wolf gets skimmed - so being
+able to say "we looked, and this one is fine" is part of the design rather
+than a concession to it.
+
+**The lifecycle was already built for this.** `reconcile_state` leaves an
+ignored finding alone in both directions - neither reopened when a later run
+sees it again nor marked fixed when one does not - and
+`findings_changed_since` keeps it out of the digest. Both were written with
+their reasoning in place well before anything could set the status. Milestone
+14 added only the door, plus the author and the reason beside it.
+
+**A dismissal names a person and carries a reason.** The same rule as an
+approval: an API key names an organisation rather than anyone in it, and a
+dismissal nobody can be asked about is not a review. The reason is required
+and is stripped before the length check, because three spaces are three
+characters and `min_length` cannot tell the difference. Any role may dismiss -
+reviewing content is what a member is for; it is adding sites and minting
+credentials that stay with the owner.
+
+**Nothing is deleted.** The check keeps running, later runs keep writing the
+`findings` row and the evidence stays where it was. What stops is the report
+raising it, which is the difference between "we looked and this is fine" and
+"we stopped looking". A test asserts the second run still records the finding
+while the digest stays quiet.
+
+`status == "ignored"` is the state and `ignored_by` / `ignore_reason` are who
+decided and why; all three are written in one place. Milestone 13's findings
+route reported `ignored` from the presence of an author, which is the author of
+the decision rather than the decision, and now reads the status.
 
 ## The scheduler and the digest
 
