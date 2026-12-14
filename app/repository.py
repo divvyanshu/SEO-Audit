@@ -459,6 +459,58 @@ def add_site(
     return site
 
 
+def archive_site(
+    session: Session, site: Site, *, now: datetime | None = None
+) -> Site:
+    """Retire a site: stop crawling it, give the plan slot back, keep the past.
+
+    Not a delete, and there is deliberately no delete. `runs`, `findings`,
+    `finding_state` and `url_patterns` all cascade from `sites`, and
+    `usage_events.site_id` is set null - so removing the row would destroy the
+    audit history and leave a statement that still totals correctly but can no
+    longer say which site a charge came from. A customer who wants their data
+    actually erased is asking an operator a different question, and should get
+    a person rather than a button.
+
+    The schedule is cleared as well as flagged. `claim_due_sites` already
+    refuses an archived site, but leaving a past `next_run_at` behind would
+    mean a restore resumes by immediately looking overdue, and a pending
+    `run_requested_at` would be honoured on restore though it was asked for
+    before the site was retired.
+    """
+    moment = now or _now()
+    site.archived_at = moment
+    site.next_run_at = None
+    site.run_requested_at = None
+    session.flush()
+    return site
+
+
+def restore_site(
+    session: Session, site: Site, *, now: datetime | None = None
+) -> Site:
+    """Bring a retired site back, if the plan still has room for it.
+
+    The cap is re-checked here and not only at `add_site`, because archiving
+    freed the slot: between retiring this one and restoring it the owner may
+    have added another, and a restore that skipped the check would be a way
+    round the plan limit.
+
+    Ownership verification survives archiving, so a restored site does not
+    have to prove itself again. The crawl does not resume on its own either:
+    `next_run_at` stays null until the cadence is set, so coming back costs
+    nothing until somebody asks for it.
+    """
+    if not site.is_archived:
+        return site
+    decision = cap_for_new_site(session, site.org_id, now=now)
+    if decision.refused:
+        raise metering.CapExceeded(decision)
+    site.archived_at = None
+    session.flush()
+    return site
+
+
 def rotate_verify_token(session: Session, site: Site) -> Site:
     """Issue a fresh token, invalidating anything published for the old one.
 
@@ -874,6 +926,11 @@ def claim_due_sites(
                     ),
                 )
             )
+            # And archived either way. This is a third condition rather than a
+            # clause inside the `or_`, because being retired overrides both
+            # ways of being due: a request made before a site was archived
+            # must not be honoured after it.
+            .where(Site.archived_at.is_(None))
             .order_by(Site.next_run_at)
             .limit(limit)
             .with_for_update(skip_locked=True)
@@ -1412,8 +1469,20 @@ def sites_of_org(session: Session) -> list[Site]:
 
 
 def site_count(session: Session) -> int:
-    """How many sites this org has. RLS scopes it; there is no org_id to pass."""
-    return int(session.scalar(select(sa_func.count()).select_from(Site)) or 0)
+    """How many live sites this org has. RLS scopes it; no org_id to pass.
+
+    Archived sites are not counted, which is the point of archiving: a
+    customer who retires a site gets the slot back. They are also not crawled,
+    so a slot freed this way costs nothing to leave lying around.
+    """
+    return int(
+        session.scalar(
+            select(sa_func.count())
+            .select_from(Site)
+            .where(Site.archived_at.is_(None))
+        )
+        or 0
+    )
 
 
 def cap_for_new_site(

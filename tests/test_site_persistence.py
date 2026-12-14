@@ -195,9 +195,15 @@ class TestHistoryAcrossRuns:
                 site_id=org["site_id"],
                 site_audit=_audit("https://a.example.in", budget=200, tickers=grown),
             )
+            # Of THIS run. `record_patterns` writes a row per run, so after
+            # two runs there are two rows for `/stocks/{slug}` - 18 from the
+            # first and 24 from the second - and an unordered select over both
+            # keeps whichever Postgres happened to return last. That is what
+            # this read used to do: it passed while the heap order followed
+            # insertion and failed as soon as anything perturbed the layout.
             patterns = {
                 r.pattern: r.urls_seen
-                for r in session.scalars(select(UrlPattern)).all()
+                for r in repository.patterns_for_run(session, second.run_id)
             }
 
         assert not second.fixed, "existing findings must not be reported as fixed"

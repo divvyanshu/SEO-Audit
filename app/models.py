@@ -110,6 +110,20 @@ class Site(Base):
     # only this, so cadence changes take effect through one recomputation
     # rather than being re-derived on every tick from a clock and a weekday.
     next_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    # Set when an owner retires a site. It stops being crawled and stops
+    # counting against the plan's site cap, and everything it has already
+    # produced stays: runs, findings and - the reason this is not a DELETE -
+    # the usage events that say what the customer was charged for. Those
+    # cascade or lose their site_id on a real delete, which would leave a
+    # statement that cannot say which site a line came from.
+    archived_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    @property
+    def is_archived(self) -> bool:
+        return self.archived_at is not None
     last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     # Consecutive scheduled failures. Backs off rather than hammering a site
     # that is down, and is the signal for telling the owner something is wrong.

@@ -1,6 +1,6 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 15** of the
+SEO agent for Indian financial-content sites. Through **milestone 16** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
@@ -31,6 +31,7 @@ finally be exposed to the people it is for.
 | 13. The results surface | **done** (ask for a run; read runs, findings and inventory) |
 | 14. The human-review loop | **done** (dismiss a finding with a reason, and put it back) |
 | 15. A second person | **done** (invite, list, promote, remove; the last owner stays) |
+| 16. Site lifecycle | **done** (change the schedule, retire a site, get the slot back) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -381,6 +382,47 @@ facts. Collapsing them into one number would be the service inferring how big a
 site is and presenting it as measured. `is_heuristic` survives to the API for
 the same reason: a display or editorial judgement must not reach a caller
 labelled simply as a problem.
+
+## Retiring a site
+
+| Route | |
+|---|---|
+| `PATCH /sites/{site_id}` | change cadence and slot (owner only) |
+| `POST /sites/{site_id}/archive` | retire it; the plan slot comes back |
+| `POST /sites/{site_id}/restore` | bring it back, if the plan has room |
+
+Until milestone 16 a site could be added and never changed or removed, which
+with a hard site cap per plan made a typo permanent: three sites on `starter`,
+one of them wrong, and the account was stuck.
+
+**There is no `DELETE`, deliberately.** `runs`, `findings`, `finding_state`
+and `url_patterns` all cascade from `sites`, and `usage_events.site_id` is set
+null — so deleting the row would destroy the audit history and leave a
+statement that still totals correctly but can no longer say which site a
+charge came from. Retiring stops the crawling, which is what "remove this
+site" nearly always means, and the history stays. Actual erasure is a question
+for an operator, not a button. Tests assert the usage events, runs and
+findings all survive, and that the findings stay readable afterwards.
+
+**A retired site is listed, not hidden.** A site that has quietly stopped
+being audited is exactly what an owner needs to see; filtering it out of
+`GET /me/sites` would make it look deleted.
+
+**Restoring re-checks the cap**, because archiving freed the slot and the
+owner may have used it since — otherwise archive-then-restore would be a way
+round the plan limit. Ownership verification survives, and the crawl does not
+resume until a cadence is set.
+
+**The origin is not editable.** Findings are fingerprinted against a site's
+URLs, so a rename would silently reattribute a history to a different site.
+Add the other site and retire this one.
+
+`archive_site` clears `next_run_at` and `run_requested_at` as well as setting
+the flag, so a request made before a site was retired is not honoured after
+it. `claim_due_sites` also tests `archived_at` independently of both — pure
+defence in depth, for the future bug that writes a schedule onto a retired
+site. A mutation deleting that clause passed every other test in the file,
+which is how the test that now covers it came to be written.
 
 ## Who is in the organisation
 

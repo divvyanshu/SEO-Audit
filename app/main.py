@@ -64,6 +64,7 @@ from app import auth, metering, oauth, proposals, repository, runner
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
+from app.models import Site
 from app.engine_loader import CHECKS, SECURITY_CHECKS, vendor_commit
 
 logging.basicConfig(level=logging.INFO)
@@ -437,6 +438,13 @@ def my_sites(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
                     ),
                     "last_run_at": (
                         site.last_run_at.isoformat() if site.last_run_at else None
+                    ),
+                    # Listed rather than hidden: a site that has quietly
+                    # stopped being audited is exactly the thing an owner
+                    # needs to see, and a filtered list would make it look
+                    # like it had been deleted.
+                    "archived_at": (
+                        site.archived_at.isoformat() if site.archived_at else None
                     ),
                 }
                 for site in sites
@@ -939,6 +947,7 @@ def request_run(
     """
     with tenant_session(caller.org_id) as session:
         site = _site_or_404(session, site_id)
+        _refuse_if_archived(site)
 
         try:
             verification.authorise(site)
@@ -1296,3 +1305,149 @@ def remove_member(
         raise _member_error(exc)
     except ValueError:
         raise _member_error(auth.NoSuchMember(user_id))
+
+
+# ---------------------------------------------------------------------------
+# A site's settings, and retiring one.
+# ---------------------------------------------------------------------------
+
+
+def _refuse_if_archived(site: Site) -> None:
+    if site.is_archived:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "kind": "site_archived",
+                "message": "this site is retired; restore it first",
+                "hint": f"POST /sites/{site.id}/restore",
+            },
+        )
+
+
+class SiteSettingsBody(BaseModel):
+    """What an owner may change about a site after adding it.
+
+    Not the origin: a site's identity is its origin, findings are fingerprinted
+    against its URLs, and letting it be edited would silently reattribute a
+    history to a different site. Add the other one and retire this one.
+    """
+
+    cadence: Optional[str] = None
+    run_weekday: Optional[int] = Field(default=None, ge=0, le=6)
+    run_hour: Optional[int] = Field(default=None, ge=0, le=23)
+
+    @field_validator("cadence")
+    @classmethod
+    def _a_known_cadence(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cadence = value.strip().lower()
+        if cadence not in scheduler.CADENCES:
+            raise ValueError(
+                f"cadence must be one of: {', '.join(scheduler.CADENCES)}"
+            )
+        return cadence
+
+
+@app.patch("/sites/{site_id}")
+def update_site(
+    site_id: uuid.UUID,
+    body: SiteSettingsBody,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Change how often a site is audited, and when.
+
+    Owners only: cadence is what the plan's page allowance is spent on, and
+    spending is the owner's call. `scheduler.apply_cadence` owns `next_run_at`,
+    so a settings change can never leave it stale.
+    """
+    try:
+        caller.require_role("owner")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        _refuse_if_archived(site)
+        scheduler.apply_cadence(
+            session,
+            site,
+            cadence=body.cadence,
+            run_weekday=body.run_weekday,
+            run_hour=body.run_hour,
+        )
+        return {"site": _site_settings_out(site)}
+
+
+@app.post("/sites/{site_id}/archive")
+def archive_site(
+    site_id: uuid.UUID, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Retire a site: stop auditing it and give the plan slot back.
+
+    There is no `DELETE /sites/{site_id}`, deliberately. Everything a site has
+    produced either cascades from the row or loses its link to it, including
+    the usage events behind the statement, so a delete would leave a bill that
+    totals correctly and can no longer say what it was for. Retiring stops the
+    crawling, which is what "remove this site" nearly always means, and the
+    history stays. Erasure is a question for an operator, not a button.
+    """
+    try:
+        caller.require_role("owner")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        if site.is_archived:
+            return {"status": "already_archived", "site": _site_settings_out(site)}
+        repository.archive_site(session, site)
+        return {"status": "archived", "site": _site_settings_out(site)}
+
+
+@app.post("/sites/{site_id}/restore")
+def restore_site(
+    site_id: uuid.UUID, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Bring a retired site back, if the plan still has room.
+
+    The cap is checked again here because archiving freed the slot and the
+    owner may have used it since. Ownership verification survives, and the
+    crawl does not resume until a cadence is set.
+    """
+    try:
+        caller.require_role("owner")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        if not site.is_archived:
+            return {"status": "not_archived", "site": _site_settings_out(site)}
+        try:
+            repository.restore_site(session, site)
+        except metering.CapExceeded as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "cap_exceeded",
+                    "message": exc.decision.reason,
+                    "limit": exc.decision.limit,
+                    "hint": "retire another site, or move to a bigger plan",
+                },
+            )
+        return {"status": "restored", "site": _site_settings_out(site)}
+
+
+def _site_settings_out(site: Site) -> dict[str, Any]:
+    return {
+        "site_id": str(site.id),
+        "origin": site.origin,
+        "verified": site.is_verified,
+        "cadence": site.cadence,
+        "run_weekday": site.run_weekday,
+        "run_hour": site.run_hour,
+        "pages_budget": site.pages_budget,
+        "next_run_at": site.next_run_at.isoformat() if site.next_run_at else None,
+        "archived_at": site.archived_at.isoformat() if site.archived_at else None,
+    }
