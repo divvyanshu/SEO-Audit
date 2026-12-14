@@ -23,9 +23,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import auth, provisioning, repository, verification
-from app.db import admin_session, tenant_session
+from app.db import tenant_session
 from app.main import app
-from app.models import User
 
 NOW = dt.datetime(2026, 12, 11, 9, 0, tzinfo=dt.timezone.utc)
 SELF_SERVE = verification.SELF_SERVE_METHODS
@@ -82,11 +81,15 @@ def owner(tenant):
 
 @pytest.fixture
 def member(tenant):
-    """A second person in the same org, in the non-owner role."""
-    with admin_session() as session:
-        session.add(
-            User(org_id=tenant.org_id, email="member@one.example.in", role="member")
-        )
+    """A second person in the same org, in the non-owner role.
+
+    Invited through the product, as a customer would. Until milestone 15 this
+    fixture inserted the row with `admin_session`, because nothing could
+    create a non-owner user - which meant it was asserting about a state the
+    product could not reach, and so proving less than it looked.
+    """
+    owner_token, owner_caller = _sign_in("owner@one.example.in")
+    auth.invite_member(owner_caller, "member@one.example.in", role="member")
     token, caller = _sign_in("member@one.example.in")
     assert caller.role == "member"
     return {"token": token, "caller": caller}

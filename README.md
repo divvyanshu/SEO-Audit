@@ -1,6 +1,6 @@
 # seo-agent
 
-SEO agent for Indian financial-content sites. Through **milestone 14** of the
+SEO agent for Indian financial-content sites. Through **milestone 15** of the
 build spec: a single-page audit behind `POST /audit`, multi-tenant Postgres with
 row-level security, whole-site runs that cluster URLs by shape and audit
 representatives instead of every page, site crawling gated on proven ownership,
@@ -30,6 +30,7 @@ finally be exposed to the people it is for.
 | 12. Self-serve site onboarding | **done** (add a site, prove you own it, no CLI) |
 | 13. The results surface | **done** (ask for a run; read runs, findings and inventory) |
 | 14. The human-review loop | **done** (dismiss a finding with a reason, and put it back) |
+| 15. A second person | **done** (invite, list, promote, remove; the last owner stays) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -380,6 +381,54 @@ facts. Collapsing them into one number would be the service inferring how big a
 site is and presenting it as measured. `is_heuristic` survives to the API for
 the same reason: a display or editorial judgement must not reach a caller
 labelled simply as a problem.
+
+## Who is in the organisation
+
+| Route | |
+|---|---|
+| `POST /org/members` | add somebody (owner only) |
+| `GET /org/members` | who is here (any role) |
+| `PATCH /org/members/{user_id}` | promote or demote (owner only) |
+| `DELETE /org/members/{user_id}` | remove them (owner only) |
+
+`ROLES` and `require_role` had been in the code since milestone 11, but
+nothing in the product could create a user other than the owner that
+`provisioning` makes. The `member` role was unreachable in production, every
+test that needed one inserted the row through `admin_session`, and
+`require_role` was guarding a distinction only tests could produce. Those
+fixtures in milestones 12 and 14 now go through the invite, so what they
+assert is something a customer can actually reach.
+
+**An invite needs no credential of its own.** `request_login` issues a code to
+any address that has a user row, so the row *is* the invite: the person still
+proves they can read that mailbox before anything happens. That is the same
+property an acceptance token would have bought, with one fewer secret to
+store, expire and leak. A test asserts no `inv_` prefix exists.
+
+**One address belongs to one organisation.** `users.email` is unique across
+the whole table, so inviting an address another tenant holds fails on the
+constraint — we never read that row, since RLS hides it. The answer does say
+out loud that the address has an account somewhere, which `request_login`
+deliberately refuses to reveal. The difference is who is asking: there, an
+anonymous prober, and the defence is the identical response; here, an
+authenticated owner of a paying account whose alternative is an invite that
+silently never arrives. The message names no organisation.
+
+**An org always keeps an owner.** Removing or demoting the last one is
+refused with `would_strand_org` — not a permission problem but an invariant,
+since an org with no owner cannot mint a key, add a site or invite anybody
+back, and nothing in the product could repair it. Promote somebody first and
+the original owner can then leave.
+
+**Removing somebody:** their sessions and sign-in codes cascade, so access
+stops at once rather than at the end of a session's fortnight. What they
+decided stays — `finding_state.ignored_by` is set null, keeping the dismissal
+and its reason while losing only the name, because a finding must not reopen
+just because the reviewer left. API keys they minted keep working, also
+deliberately: a key belongs to the organisation rather than to whoever typed
+the command, and a deploy should not fail on somebody's last day. Revoking it
+is a separate, visible act. All three are asserted by tests so they stay
+choices rather than accidents.
 
 ## Answering a finding
 

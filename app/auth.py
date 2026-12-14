@@ -57,11 +57,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import email as email_module
 from app.db import admin_session, tenant_session
-from app.models import ApiKey, AuthSession, LoginToken, User
+from app.models import ApiKey, AuthSession, LoginToken, Org, User
 
 logger = logging.getLogger("seo-agent.auth")
 
@@ -128,6 +129,29 @@ class InvalidCredential(AuthError):
 
 class NotPermitted(AuthError):
     """Authenticated, and not allowed to do this."""
+
+
+class AlreadyAMember(AuthError):
+    """That address is already in this organisation."""
+
+
+class AddressTaken(AuthError):
+    """That address belongs to an organisation the caller cannot see."""
+
+
+class NoSuchMember(AuthError):
+    """No user with that id in the caller's organisation."""
+
+
+class WouldStrandOrg(AuthError):
+    """The change would leave an organisation with nobody who can administer it.
+
+    Not a permission problem - the caller is allowed to remove people and to
+    change roles. It is an invariant: an org with no owner cannot mint a key,
+    add a site or invite anybody back, and nothing in the product can repair
+    it, because creating a user is an owner's act. The only road back would be
+    a hand-written SQL statement against the customer's data.
+    """
 
 
 class RateLimited(AuthError):
@@ -657,6 +681,174 @@ def users_of_org(org_id: uuid.UUID) -> list[dict[str, object]]:
         ]
 
 
+# ---------------------------------------------------------------------------
+# Who is in the organisation.
+#
+# `ROLES` and `require_role` have been here since milestone 11, but until now
+# nothing could create a user other than the owner that `provisioning` makes,
+# so `member` was unreachable in production and every test that needed one
+# inserted the row through `admin_session` - a state the product could not
+# produce, and therefore a test proving nothing.
+#
+# An invite needs no credential of its own. `request_login` issues a code to
+# any address that has a user row, so the row IS the invite: the person still
+# proves they can read that mailbox before anything happens, which is the same
+# property an acceptance token would have given, with one fewer secret in the
+# database and one fewer thing to expire.
+# ---------------------------------------------------------------------------
+
+INVITE_SUBJECT = "You have been added to an account"
+
+
+def render_invite_email(
+    *, invited_by: Optional[str], org_name: Optional[str], url: Optional[str] = None
+) -> str:
+    who = invited_by or "Someone"
+    where = f" to {org_name}" if org_name else ""
+    lines = [
+        f"{who} added you{where}.",
+        "",
+        "There is no password and no invite link to lose: ask for a sign-in "
+        "code with this address whenever you want in, and it arrives here.",
+    ]
+    if url:
+        lines += ["", f"Sign in here: {url}/sign-in"]
+    lines += [
+        "",
+        "If you were not expecting this, you can ignore it. Nobody can sign in "
+        "as you without reading this mailbox.",
+    ]
+    return "\n".join(lines)
+
+
+def _member_summary(row: User) -> dict[str, object]:
+    return {"id": str(row.id), "email": row.email, "role": row.role}
+
+
+def _owner_ids(session: Session) -> list[uuid.UUID]:
+    return list(
+        session.scalars(select(User.id).where(User.role == "owner")).all()
+    )
+
+
+def invite_member(
+    caller: "Caller",
+    raw_email: str,
+    *,
+    role: str = "member",
+    sender: Optional[Sender] = None,
+    config: Optional[email_module.MailConfig] = None,
+    env: Optional[dict[str, str]] = None,
+    now: Optional[datetime] = None,
+) -> dict[str, object]:
+    """Add somebody to the caller's org and tell them they can sign in.
+
+    Raises `AlreadyAMember` when the address is already in this org, and
+    `AddressTaken` when it belongs to an organisation the caller cannot see.
+
+    That second answer says out loud that the address has an account
+    somewhere, which `request_login` deliberately refuses to reveal. The
+    difference is who is asking: there, an anonymous prober, and the defence
+    is the identical response. Here, an authenticated owner of a paying
+    account, whose alternative is an invite that silently never arrives. A
+    broken invite with a cheerful answer is worse than a plain no, and the
+    message names no organisation.
+    """
+    caller.require_role("owner")
+    if role not in ROLES:
+        raise NotPermitted(f"role must be one of: {', '.join(ROLES)}")
+    email = normalise_email(raw_email)
+    if not email or "@" not in email:
+        raise NotPermitted("that is not an email address")
+
+    with tenant_session(caller.org_id) as session:
+        existing = session.scalars(select(User).where(User.email == email)).first()
+        if existing is not None:
+            raise AlreadyAMember(email)
+        org = session.get(Org, caller.org_id)
+        org_name = org.name if org is not None else None
+
+    try:
+        with tenant_session(caller.org_id) as session:
+            row = User(org_id=caller.org_id, email=email, role=role)
+            session.add(row)
+            session.flush()
+            summary = _member_summary(row)
+    except IntegrityError as exc:
+        # `users.email` is unique across the whole table, not per org, so an
+        # address that belongs to another tenant fails here. We never read
+        # that row - RLS hides it - and the constraint is what tells us.
+        raise AddressTaken(email) from exc
+
+    if sender is not None or email_module.is_configured():
+        send = sender or email_module.send
+        send(
+            to=[email],
+            subject=INVITE_SUBJECT,
+            text=render_invite_email(
+                invited_by=caller.email, org_name=org_name, url=app_url(env)
+            ),
+            idempotency_key=f"invite:{summary['id']}",
+            config=config,
+        )
+    else:
+        logger.warning("member added but email is not configured; they were not told")
+    return summary
+
+
+def list_members(caller: "Caller") -> list[dict[str, object]]:
+    caller.require_role(*ROLES)
+    return users_of_org(caller.org_id)
+
+
+def change_member_role(
+    caller: "Caller", user_id: str, *, role: str
+) -> dict[str, object]:
+    """Promote or demote somebody. Refuses to remove the last owner."""
+    caller.require_role("owner")
+    if role not in ROLES:
+        raise NotPermitted(f"role must be one of: {', '.join(ROLES)}")
+    with tenant_session(caller.org_id) as session:
+        row = session.get(User, uuid.UUID(str(user_id)))
+        if row is None:
+            raise NoSuchMember(user_id)
+        if row.role == "owner" and role != "owner" and _owner_ids(session) == [row.id]:
+            raise WouldStrandOrg("this is the only owner; promote somebody first")
+        row.role = role
+        session.flush()
+        return _member_summary(row)
+
+
+def remove_member(caller: "Caller", user_id: str) -> dict[str, object]:
+    """Take somebody out of the org. Refuses to remove the last owner.
+
+    Their sessions and sign-in codes go with the row (both cascade), so access
+    stops at once rather than at the end of a session's fortnight. Judgements
+    they recorded stay: `finding_state.ignored_by` is set null, which keeps
+    the dismissal and its reason while losing only the name. A dismissal is a
+    fact about the site, and it should not come back as an open finding
+    because the person who made it has left.
+
+    API keys they minted keep working, deliberately: `api_keys.created_by` is
+    set null too. A key belongs to the organisation rather than to whoever
+    typed the command, and a deploy should not start failing on somebody's
+    last day. Revoking it is a separate, visible act - `DELETE
+    /auth/api-keys/{key_id}` - and `GET /auth/api-keys` lists what there is to
+    revoke. Worth knowing when you remove somebody for cause.
+    """
+    caller.require_role("owner")
+    target = uuid.UUID(str(user_id))
+    with tenant_session(caller.org_id) as session:
+        row = session.get(User, target)
+        if row is None:
+            raise NoSuchMember(user_id)
+        if row.role == "owner" and _owner_ids(session) == [row.id]:
+            raise WouldStrandOrg("this is the only owner; promote somebody first")
+        summary = _member_summary(row)
+        session.delete(row)
+    return summary
+
+
 __all__ = [
     "LOGIN_TOKEN_TTL",
     "SESSION_TTL",
@@ -690,4 +882,14 @@ __all__ = [
     "revoke_api_key",
     "sweep",
     "users_of_org",
+    "AlreadyAMember",
+    "AddressTaken",
+    "NoSuchMember",
+    "WouldStrandOrg",
+    "INVITE_SUBJECT",
+    "render_invite_email",
+    "invite_member",
+    "list_members",
+    "change_member_role",
+    "remove_member",
 ]

@@ -1168,3 +1168,131 @@ def unignore_finding(
 ) -> dict[str, Any]:
     """Put it back in the report. Returns to `open`; the next run reconciles it."""
     return _finding_decision(site_id, fingerprint, caller, ignore=False)
+
+
+# ---------------------------------------------------------------------------
+# Who is in the organisation.
+# ---------------------------------------------------------------------------
+
+
+def _a_known_role(value: str) -> str:
+    """A role the code knows about.
+
+    Checked here so a typo is a 422 about the field rather than a 403, which
+    would say the caller may not do this when in fact they may. `auth` checks
+    it again for callers that arrive without passing through a route.
+    """
+    role = value.strip().lower()
+    if role not in auth.ROLES:
+        raise ValueError(f"role must be one of: {', '.join(auth.ROLES)}")
+    return role
+
+
+class InviteBody(BaseModel):
+    email: str = Field(..., min_length=3, max_length=320)
+    role: str = Field(default="member")
+
+    @field_validator("role")
+    @classmethod
+    def _role_is_known(cls, value: str) -> str:
+        return _a_known_role(value)
+
+
+class RoleBody(BaseModel):
+    role: str = Field(...)
+
+    @field_validator("role")
+    @classmethod
+    def _role_is_known(cls, value: str) -> str:
+        return _a_known_role(value)
+
+
+def _member_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, auth.AlreadyAMember):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "kind": "already_a_member",
+                "message": "that address is already in this organisation",
+            },
+        )
+    if isinstance(exc, auth.AddressTaken):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "kind": "address_taken",
+                "message": (
+                    "that address already has an account elsewhere; it can "
+                    "belong to one organisation only"
+                ),
+            },
+        )
+    if isinstance(exc, auth.NoSuchMember):
+        return HTTPException(
+            status_code=404,
+            detail={"kind": "no_such_member", "message": "nobody here with that id"},
+        )
+    return HTTPException(
+        status_code=409,
+        detail={"kind": "would_strand_org", "message": str(exc)},
+    )
+
+
+@app.post("/org/members", status_code=201)
+def invite_member(
+    body: InviteBody, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Add somebody to this org. Owners only.
+
+    There is no invite link and no acceptance step. `request_login` already
+    issues a code to any address that has a user row, so the row is the
+    invite: they still prove they can read that mailbox before anything
+    happens, which is what an acceptance token would have bought, without a
+    second secret to store, expire and leak.
+    """
+    try:
+        member = auth.invite_member(caller, body.email, role=body.role)
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    except (auth.AlreadyAMember, auth.AddressTaken) as exc:
+        raise _member_error(exc)
+    return {"member": member}
+
+
+@app.get("/org/members")
+def list_members(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    """Everybody in this org. Any role may look; only an owner may change it."""
+    try:
+        return {"members": auth.list_members(caller)}
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+
+@app.patch("/org/members/{user_id}")
+def change_member_role(
+    user_id: str, body: RoleBody, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    try:
+        return {"member": auth.change_member_role(caller, user_id, role=body.role)}
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    except (auth.NoSuchMember, auth.WouldStrandOrg) as exc:
+        raise _member_error(exc)
+    except ValueError:
+        raise _member_error(auth.NoSuchMember(user_id))
+
+
+@app.delete("/org/members/{user_id}")
+def remove_member(
+    user_id: str, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Take somebody out. Their sessions and codes go with them; what they
+    decided stays, and keys they minted keep working until revoked."""
+    try:
+        return {"status": "removed", "member": auth.remove_member(caller, user_id)}
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    except (auth.NoSuchMember, auth.WouldStrandOrg) as exc:
+        raise _member_error(exc)
+    except ValueError:
+        raise _member_error(auth.NoSuchMember(user_id))

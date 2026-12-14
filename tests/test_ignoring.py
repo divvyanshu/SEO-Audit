@@ -21,9 +21,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import auth, digest, provisioning, repository, runner, verification
-from app.db import admin_session, tenant_session
+from app.db import tenant_session
 from app.main import app
-from app.models import Finding, FindingState, User
+from app.models import Finding, FindingState
 
 NOW = dt.datetime(2026, 12, 11, 9, 0, tzinfo=dt.timezone.utc)
 
@@ -79,18 +79,14 @@ def owner(tenant):
 
 @pytest.fixture
 def member(owner):
-    """A member of the same org.
+    """A member of the same org, invited the way a customer would.
 
-    Inserted directly, because nothing in the product can create a non-owner
-    user yet: `provisioning` makes the owner and there is no invite route. The
-    `member` role is therefore unreachable in production even though
-    `require_role` distinguishes it - worth its own milestone, and flagged
-    here rather than papered over.
+    Milestone 14 inserted this row through `admin_session` and said so, because
+    nothing in the product could create a non-owner user. Milestone 15 added
+    the invite, so the fixture now goes through it and the test below actually
+    says something about a role a customer can hand out.
     """
-    with admin_session() as session:
-        session.add(
-            User(org_id=owner["org_id"], email="member@one.example.in", role="member")
-        )
+    auth.invite_member(owner["caller"], "member@one.example.in", role="member")
     token, caller = _sign_in("member@one.example.in")
     assert caller.role == "member"
     return {"token": token, "caller": caller}
