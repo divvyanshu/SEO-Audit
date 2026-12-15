@@ -60,6 +60,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import activity
 from app import email as email_module
 from app.db import admin_session, tenant_session
 from app.models import ApiKey, AuthSession, LoginToken, Org, User
@@ -618,6 +619,15 @@ def create_api_key(
         session.add(row)
         session.flush()
         summary = _key_summary(row)
+        # The label, never the secret. What the trail needs to answer is "who
+        # gave something access", and the answer is the label and the person.
+        activity.record(
+            session,
+            caller=caller,
+            action="api_key.created",
+            subject=row.label or str(row.id),
+            detail={"id": str(row.id)},
+        )
     return token, summary
 
 
@@ -645,6 +655,13 @@ def revoke_api_key(
         if row is None or row.revoked_at is not None:
             return False
         row.revoked_at = moment
+        activity.record(
+            session,
+            caller=caller,
+            action="api_key.revoked",
+            subject=row.label or str(row.id),
+            detail={"id": str(row.id)},
+        )
     return True
 
 
@@ -773,6 +790,13 @@ def invite_member(
             row = User(org_id=caller.org_id, email=email, role=role)
             session.add(row)
             session.flush()
+            activity.record(
+                session,
+                caller=caller,
+                action="member.invited",
+                subject=email,
+                detail={"role": role, "user_id": str(row.id)},
+            )
             summary = _member_summary(row)
     except IntegrityError as exc:
         # `users.email` is unique across the whole table, not per org, so an
@@ -814,8 +838,16 @@ def change_member_role(
             raise NoSuchMember(user_id)
         if row.role == "owner" and role != "owner" and _owner_ids(session) == [row.id]:
             raise WouldStrandOrg("this is the only owner; promote somebody first")
+        was = row.role
         row.role = role
         session.flush()
+        activity.record(
+            session,
+            caller=caller,
+            action="member.role_changed",
+            subject=row.email,
+            detail={"from": was, "to": role, "user_id": str(row.id)},
+        )
         return _member_summary(row)
 
 
@@ -845,6 +877,16 @@ def remove_member(caller: "Caller", user_id: str) -> dict[str, object]:
         if row.role == "owner" and _owner_ids(session) == [row.id]:
             raise WouldStrandOrg("this is the only owner; promote somebody first")
         summary = _member_summary(row)
+        # Before the delete, while the address is still there to copy. This is
+        # the line the trail exists for: everything else about this person is
+        # about to go, and "who removed them, and when" has to outlive it.
+        activity.record(
+            session,
+            caller=caller,
+            action="member.removed",
+            subject=row.email,
+            detail={"role": row.role, "user_id": str(row.id)},
+        )
         session.delete(row)
     return summary
 

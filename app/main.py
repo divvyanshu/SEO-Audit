@@ -60,7 +60,7 @@ from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import auth, metering, oauth, proposals, repository, runner
+from app import activity, auth, metering, oauth, proposals, repository, runner
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
@@ -568,6 +568,14 @@ def _decide(
                 status_code=409,
                 detail={"kind": "already_decided", "message": str(exc)},
             )
+        activity.record(
+            session,
+            caller=caller,
+            action="proposal.approved" if approve else "proposal.rejected",
+            subject=row.check_id,
+            detail={"proposal_id": str(row.id), "note": body.note or ""},
+            site_id=row.site_id,
+        )
         out = _proposal_out(row)
     return out
 
@@ -629,9 +637,20 @@ def connect_google(
         raise _forbidden(exc)
     try:
         with tenant_session(caller.org_id) as session:
-            _site_or_404(session, site_id)
+            site = _site_or_404(session, site_id)
             url, state = runner.begin_google_connection(
                 session, org_id=caller.org_id, site_id=site_id
+            )
+            # Recorded where a person asked for it. The callback that follows
+            # is Google's request rather than theirs, and a line written there
+            # would name whoever happened to be in the redirect.
+            activity.record(
+                session,
+                caller=caller,
+                action="site.google_connected",
+                subject=site.origin,
+                detail={"stage": "authorisation_requested"},
+                site=site,
             )
     except oauth.OAuthConfigError as exc:
         raise HTTPException(
@@ -818,6 +837,14 @@ def add_site(
                 sites=max(1, repository.site_count(session)),
             ),
         )
+        activity.record(
+            session,
+            caller=caller,
+            action="site.added",
+            subject=site.origin,
+            detail={"vertical": body.vertical, "cadence": body.cadence},
+            site=site,
+        )
         return {
             "site_id": str(site.id),
             "origin": site.origin,
@@ -903,6 +930,15 @@ def rotate_verification_token(
     with tenant_session(caller.org_id) as session:
         site = _site_or_404(session, site_id)
         repository.rotate_verify_token(session, site)
+        # That it was rotated, never the token: a verification token is a
+        # credential, and this table is read by everyone in the org.
+        activity.record(
+            session,
+            caller=caller,
+            action="site.verification_rotated",
+            subject=site.origin,
+            site=site,
+        )
         return _verification_out(site)
 
 
@@ -1007,6 +1043,14 @@ def request_run(
             )
 
         scheduler.request_run_now(session, site)
+        activity.record(
+            session,
+            caller=caller,
+            action="run.requested",
+            subject=site.origin,
+            detail={"pages_allowed": decision.allowed},
+            site=site,
+        )
         return {
             "queued": True,
             "site_id": str(site.id),
@@ -1165,6 +1209,20 @@ def _finding_decision(
                     "message": "no finding with that fingerprint on this site",
                 },
             )
+        # The reason is the point of the line. A dismissal without one is the
+        # thing this whole surface was built to stop being possible.
+        activity.record(
+            session,
+            caller=caller,
+            action="finding.ignored" if ignore else "finding.unignored",
+            subject=state.check_id,
+            detail=(
+                {"fingerprint": fingerprint, "reason": reason}
+                if ignore
+                else {"fingerprint": fingerprint}
+            ),
+            site_id=site_id,
+        )
         return _finding_out(state)
 
 
@@ -1399,6 +1457,18 @@ def update_site(
             run_weekday=body.run_weekday,
             run_hour=body.run_hour,
         )
+        activity.record(
+            session,
+            caller=caller,
+            action="site.schedule_changed",
+            subject=site.origin,
+            detail={
+                "cadence": site.cadence,
+                "run_weekday": site.run_weekday,
+                "run_hour": site.run_hour,
+            },
+            site=site,
+        )
         return {"site": _site_settings_out(site)}
 
 
@@ -1425,6 +1495,13 @@ def archive_site(
         if site.is_archived:
             return {"status": "already_archived", "site": _site_settings_out(site)}
         repository.archive_site(session, site)
+        activity.record(
+            session,
+            caller=caller,
+            action="site.archived",
+            subject=site.origin,
+            site=site,
+        )
         return {"status": "archived", "site": _site_settings_out(site)}
 
 
@@ -1459,6 +1536,13 @@ def restore_site(
                     "hint": "retire another site, or move to a bigger plan",
                 },
             )
+        activity.record(
+            session,
+            caller=caller,
+            action="site.restored",
+            subject=site.origin,
+            site=site,
+        )
         return {"status": "restored", "site": _site_settings_out(site)}
 
 
@@ -1530,3 +1614,107 @@ def update_my_notifications(
         except repository.NoSuchMemberRow:  # pragma: no cover
             raise HTTPException(status_code=404, detail={"kind": "no_such_member"})
         return {"digest": wants, "account": True}
+
+
+# ---------------------------------------------------------------------------
+# What happened in this organisation.
+# ---------------------------------------------------------------------------
+
+
+# Every route that changes something, and the action it records - or why it
+# records nothing. A test walks the app's own route table against this map and
+# fails on anything missing, so a new mutating route cannot ship without
+# somebody deciding which of the two it is. That decision is cheap to make now
+# and impossible to reconstruct later from an empty trail.
+RECORDED_WRITES = {
+    "POST /auth/api-keys": "api_key.created",
+    "DELETE /auth/api-keys/{key_id}": "api_key.revoked",
+    "POST /org/members": "member.invited",
+    "PATCH /org/members/{user_id}": "member.role_changed",
+    "DELETE /org/members/{user_id}": "member.removed",
+    "POST /sites": "site.added",
+    "PATCH /sites/{site_id}": "site.schedule_changed",
+    "POST /sites/{site_id}/archive": "site.archived",
+    "POST /sites/{site_id}/restore": "site.restored",
+    "POST /sites/{site_id}/verification/rotate": "site.verification_rotated",
+    "POST /sites/{site_id}/google/connect": "site.google_connected",
+    "POST /sites/{site_id}/runs": "run.requested",
+    "POST /sites/{site_id}/findings/{fingerprint}/ignore": "finding.ignored",
+    "POST /sites/{site_id}/findings/{fingerprint}/unignore": "finding.unignored",
+    "POST /proposals/{proposal_id}/approve": "proposal.approved",
+    "POST /proposals/{proposal_id}/reject": "proposal.rejected",
+}
+
+
+UNRECORDED_WRITES = {
+    # Changes nothing: a single-page audit is not persisted.
+    "POST /audit": "stateless",
+    # Signing in is not an act in the org. These are also the routes an
+    # attacker hits, so a trail of them is a trail of attempts rather than of
+    # decisions, and it belongs in request logs where it can be rate-limited
+    # and rotated - not in a table every member can read.
+    "POST /auth/request-link": "authentication",
+    "POST /auth/exchange": "authentication",
+    "POST /auth/logout": "authentication",
+    # Observes DNS and records what it found. The act is the world's, not the
+    # caller's; `site.verification_rotated` covers the part a person does.
+    "POST /sites/{site_id}/verification/check": "observation",
+    # Your own inbox, nobody else's business. A line saying somebody turned
+    # the weekly email off is surveillance of a personal preference, not a
+    # record of something done to the account.
+    "PATCH /me/notifications": "personal preference",
+    # Google's request, not a person's. The authorisation that a person did
+    # ask for is recorded on POST /sites/{site_id}/google/connect.
+    "GET /oauth/google/callback": "third-party callback",
+}
+
+
+@app.get("/org/activity")
+def org_activity(
+    site_id: Optional[uuid.UUID] = None,
+    action: Optional[str] = None,
+    limit: int = 50,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """What has been done in this organisation, newest first.
+
+    Any role, and an API key too: this is a record, and a record nobody can
+    read is decoration. Nothing here is a credential - a rotated verification
+    token is recorded as having been rotated, and a created API key by its
+    label - so there is nothing in it that reading could leak.
+    """
+    if action is not None and action not in activity.ACTIONS:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "kind": "unknown_action",
+                "message": f"no such action: {action}",
+                "actions": sorted(activity.ACTIONS),
+            },
+        )
+    with tenant_session(caller.org_id) as session:
+        if site_id is not None:
+            _site_or_404(session, site_id)
+        rows = activity.recent(
+            session, site_id=site_id, action=action, limit=max(1, min(limit, 200))
+        )
+        return {
+            "activity": [
+                {
+                    "at": row.created_at.isoformat(),
+                    "actor": row.actor_label,
+                    "actor_kind": row.actor_kind,
+                    "actor_user_id": (
+                        str(row.actor_user_id) if row.actor_user_id else None
+                    ),
+                    "action": row.action,
+                    "means": activity.ACTIONS[row.action],
+                    "subject": row.subject,
+                    "detail": row.detail,
+                    "site_id": str(row.site_id) if row.site_id else None,
+                    "site_origin": row.site_origin,
+                }
+                for row in rows
+            ],
+            "actions": sorted(activity.ACTIONS),
+        }

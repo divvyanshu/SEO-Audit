@@ -32,6 +32,7 @@ finally be exposed to the people it is for.
 | 14. The human-review loop | **done** (dismiss a finding with a reason, and put it back) |
 | 15. A second person | **done** (invite, list, promote, remove; the last owner stays) |
 | 16. Site lifecycle | **done** (change the schedule, retire a site, get the slot back) |
+| 17. The activity trail | **done** (16 recorded acts; the actor outlives the actor) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -396,6 +397,50 @@ facts. Collapsing them into one number would be the service inferring how big a
 site is and presenting it as measured. `is_heuristic` survives to the API for
 the same reason: a display or editorial judgement must not reach a caller
 labelled simply as a problem.
+
+## What happened in this organisation
+
+`GET /org/activity` — newest first, filterable by site and by action.
+
+Three columns already answered "who" for one act each — `finding_state.ignored_by`,
+`proposals.decided_by`, `api_keys.created_by` — and all three are `SET NULL`
+when the person leaves. That is right for them: they describe the current state
+of one row, and a departed colleague's id is no use there. It is wrong as a
+record of what happened, and once invites existed the gap became real — the
+trail you want is the one covering somebody who has since been removed.
+
+Two rules hold it together:
+
+* **A line is written in the same transaction as the act.** `activity.record`
+  takes the session the act is happening in. There is no logging step that can
+  be skipped or lost, a rolled-back act leaves no line claiming it happened,
+  and a successful one cannot be missing its line.
+* **An action id is permanent**, like a check id. `ACTIONS` is the vocabulary
+  and `record` refuses anything outside it: a typo in an action string is a
+  silent hole in the trail, and a hole is worse than an error.
+
+The actor is stored twice, deliberately. `actor_user_id` points at the row
+while it exists, for filtering by person; `actor_label` is the address or key
+label copied in at the time and survives the row being deleted. `actor_kind`
+explains a null user id rather than leaving it ambiguous — an API key names an
+org and no person, and the scheduler acts with no credential at all.
+
+**Nothing here is a credential.** A rotated verification token is recorded as
+having been rotated; a created API key by its label. A test sweeps every
+stored line for every credential prefix.
+
+**Every mutating route declares itself.** `RECORDED_WRITES` maps each one to
+its action and `UNRECORDED_WRITES` lists the rest with a reason — sign-in
+(which belongs in request logs, not a table every member reads), the stateless
+audit, the DNS check (the act is the world's, not the caller's), Google's
+callback, and your own mail preference, which is nobody else's business. A test
+walks the app's own route table against both, so a new route cannot ship
+without somebody deciding which it is. That decision is cheap now and
+impossible to reconstruct later from an empty trail.
+
+Append-only: nothing in this codebase updates or deletes a row. A trail
+somebody can edit answers "what happened" with "whatever was convenient
+afterwards".
 
 ## What mail you get
 

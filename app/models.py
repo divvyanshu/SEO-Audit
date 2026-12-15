@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import (
     BigInteger,
@@ -694,6 +694,73 @@ class ApiKey(Base):
 # is. Looking a user up by email before their org is known (login) is therefore
 # an `admin_session` operation by necessity — which is the correct reading,
 # since at that point there is no tenant to scope to yet.
+class Activity(Base):
+    """One consequential act, and who did it. Append-only.
+
+    The three `*_by` columns elsewhere in this file - `finding_state.ignored_by`,
+    `proposals.decided_by`, `api_keys.created_by` - each answer "who" for one
+    act, and all three are `SET NULL` when the person leaves. That is right for
+    them: those columns exist to show the current state of one row, and a
+    departed colleague's id is no use there. It is wrong as a record of what
+    happened, which is what this table is.
+
+    So the actor is stored twice, deliberately. `actor_user_id` points at the
+    row while it exists, for filtering by person; `actor_label` is the address
+    or key label copied in at the time, which survives the row being deleted.
+    A trail that forgets who did something as soon as they are removed is the
+    trail you need precisely when somebody has been removed.
+
+    `actor_kind` exists so a null `actor_user_id` is explained rather than
+    ambiguous: an API key names an org and no person, and the scheduler acts
+    with no credential at all.
+
+    Nothing in this codebase updates or deletes a row here. `subject` and
+    `detail` hold what was acted on and why - never a credential, since a
+    reason is written by a person and a token is not a reason.
+    """
+
+    __tablename__ = "activity"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    # Who. See the class docstring for why the label is copied rather than
+    # joined: the user row may be gone by the time anybody reads this.
+    actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    actor_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    actor_label: Mapped[str] = mapped_column(Text, nullable=False)
+
+    # What. `action` is permanent, like a check id: it is stored, filtered on,
+    # and will appear in exports, so renaming one rewrites history.
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    subject: Mapped[Optional[str]] = mapped_column(Text)
+    detail: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+
+    # Which site, where one applies. SET NULL rather than CASCADE: a retired
+    # site can be deleted one day, and "who archived it" outlives it. The
+    # origin is copied in for the same reason as the actor label.
+    site_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sites.id", ondelete="SET NULL")
+    )
+    site_origin: Mapped[Optional[str]] = mapped_column(Text)
+
+    __table_args__ = (
+        Index("ix_activity_org_created", "org_id", "created_at"),
+        Index("ix_activity_org_action", "org_id", "action"),
+    )
+
+
 TENANT_TABLES = (
     "orgs",
     "users",
@@ -710,6 +777,7 @@ TENANT_TABLES = (
     "login_tokens",
     "auth_sessions",
     "api_keys",
+    "activity",
 )
 
 # How each table's rows are tied to an org, for the RLS policies and for the
@@ -730,4 +798,5 @@ TENANT_KEY = {
     "login_tokens": "org_id",
     "auth_sessions": "org_id",
     "api_keys": "org_id",
+    "activity": "org_id",
 }

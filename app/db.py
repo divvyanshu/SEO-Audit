@@ -106,6 +106,29 @@ def tenant_session(org_id: uuid.UUID | str) -> Iterator[Session]:
         session.close()
 
 
+def current_org(session: Session) -> uuid.UUID:
+    """The org a `tenant_session` is scoped to, read back from the session.
+
+    For work with no caller behind it - the scheduler - which still has to say
+    which org a row belongs to. Reading it back from the session rather than
+    taking an argument means there is no way to write into another tenant from
+    such a path: the value is the one RLS is already enforcing.
+
+    An `admin_session` has no setting, so `app.current_org` comes back empty
+    and this raises rather than guessing. That is the fail-closed-and-loud
+    behaviour the tenancy rules ask for everywhere else.
+    """
+    raw = session.execute(
+        text("SELECT current_setting('app.current_org', true)")
+    ).scalar()
+    if not raw:
+        raise TenancyError(
+            "this session is not scoped to an org, so there is no org for it "
+            "to act in. Use tenant_session."
+        )
+    return uuid.UUID(raw)
+
+
 @contextmanager
 def admin_session() -> Iterator[Session]:
     """An unscoped session for migrations, provisioning orgs, and tests.
