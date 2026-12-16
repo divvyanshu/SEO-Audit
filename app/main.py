@@ -60,7 +60,8 @@ from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import activity, auth, export, metering, oauth, proposals, repository, runner
+from app import activity, auth, catalogue, export, metering, oauth, proposals
+from app import repository, runner
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
@@ -1006,9 +1007,19 @@ def _run_out(run) -> dict[str, Any]:
 
 
 def _finding_out(state) -> dict[str, Any]:
+    # What the check is, from the catalogue. The finding's own message says
+    # what is wrong with this page; this says what the check looks for at all,
+    # which is the question somebody reading a list of twelve `check_id`
+    # strings actually has. `flag_only` travels with it, so a compliance
+    # -adjacent flag cannot reach a screen without the sentence saying it is
+    # not a verdict.
+    entry = catalogue.describe(state.check_id)
     return {
         "fingerprint": state.fingerprint,
         "check_id": state.check_id,
+        "means": entry["description"] if entry else None,
+        "flag_only": bool(entry and entry["flag_only"]),
+        "note": entry.get("note") if entry else None,
         "url": state.url,
         "severity": state.severity,
         "status": state.status,
@@ -1868,4 +1879,42 @@ def close_account(
             "still here: GET /org/export keeps working, and talking to us can "
             "reopen the account."
         ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# What we check.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/checks")
+def list_checks(
+    source: Optional[str] = None,
+    flag_only: Optional[bool] = None,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Every check this product runs, what it looks for, and what it will not claim.
+
+    Authenticated, any role, API keys included. It holds no tenant data at all
+    - it is the same list for everybody - but it is not public, because a
+    prospect asking what we check should be reading the website, and an
+    unauthenticated route is a surface to be maintained forever in exchange for
+    saving them a sign-up.
+
+    `flag_only` marks the compliance-adjacent checks. Those look at pages in a
+    regulated industry, where whether a page is acceptable depends on who
+    published it, what they are selling and which rules bind them - none of
+    which can be read off the HTML. They report what is present or absent and
+    stop, and each carries the sentence saying so.
+    """
+    rows = catalogue.entries()
+    if source is not None:
+        rows = [r for r in rows if r["source"] == source]
+    if flag_only is not None:
+        rows = [r for r in rows if r["flag_only"] is flag_only]
+    return {
+        "checks": rows,
+        "counts": catalogue.summary(),
+        "classes": list(catalogue.CLASSES),
+        "engine_commit": vendor_commit(),
     }

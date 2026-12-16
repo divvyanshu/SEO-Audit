@@ -287,6 +287,61 @@ class TestReadingRuns:
         assert body["runs"] == []
 
 
+class TestAFindingSaysWhatTheCheckIs:
+    """Milestone 19. A list of twelve `check_id` strings is not a report."""
+
+    def test_it_carries_what_the_check_looks_for(self, client, verified):
+        _an_audit(verified["org_id"], verified["site_id"])
+        row = client.get(
+            f"/sites/{verified['site_id']}/findings",
+            headers=_auth(verified["token"]),
+        ).json()["findings"][0]
+        assert row["check_id"] == "title-too-long"
+        assert "60 characters" in row["means"]
+        assert row["flag_only"] is False
+        assert row["note"] is None
+
+    def test_a_compliance_flag_arrives_with_its_sentence(self, client, verified):
+        """The one that matters: a flag cannot reach a screen bare.
+
+        Whether a page is acceptable depends on who published it and which
+        rules bind them, neither of which is in the HTML - so the sentence
+        saying this is not a verdict travels with the finding rather than
+        living in documentation the caller may not have read.
+        """
+        _an_audit(
+            verified["org_id"],
+            verified["site_id"],
+            check="fin-promissory-return-language",
+        )
+        rows = client.get(
+            f"/sites/{verified['site_id']}/findings",
+            headers=_auth(verified["token"]),
+        ).json()["findings"]
+        row = next(
+            r for r in rows if r["check_id"] == "fin-promissory-return-language"
+        )
+        assert row["flag_only"] is True
+        assert "does not decide" in row["note"]
+
+    def test_an_uncatalogued_check_is_honest_about_it(self, client, verified):
+        """None, not "no description available".
+
+        A finding whose check the catalogue does not have is a gap worth
+        seeing in the response rather than something to paper over.
+        """
+        _an_audit(
+            verified["org_id"], verified["site_id"], check="not-a-real-check"
+        )
+        rows = client.get(
+            f"/sites/{verified['site_id']}/findings",
+            headers=_auth(verified["token"]),
+        ).json()["findings"]
+        row = next(r for r in rows if r["check_id"] == "not-a-real-check")
+        assert row["means"] is None
+        assert row["flag_only"] is False
+
+
 class TestReadingFindings:
     def test_a_finding_reaches_the_caller(self, client, verified):
         _an_audit(verified["org_id"], verified["site_id"])

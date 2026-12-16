@@ -409,6 +409,85 @@ def check_instrument_structured_data(*, html: str, url: str, facts: dict[str, An
     ]
 
 
+# What each of these checks is, in the same shape the vendored engine uses for
+# its own: {check_id: (class, description)}, class being "review" or
+# "attention". Declared here, beside the functions, so one file still lists
+# everything this product checks beyond the engine.
+#
+# A test runs every check in this module and asserts that each id it emits
+# appears here, so the declaration cannot drift from the code.
+CATALOGUE: dict[str, tuple[str, str]] = {
+    "fin-promissory-return-language": (
+        "attention",
+        "The page uses language that promises or assures a return. Whether "
+        "that is acceptable depends on who published it, what it is selling "
+        "and which rules apply to them, which this cannot know - so this is a "
+        "flag for a person to read, not a finding about the law.",
+    ),
+    "fin-advice-without-disclaimer": (
+        "attention",
+        "The page reads as advice about what to buy or sell and carries no "
+        "visible disclaimer. Whether one is required here is a question for "
+        "the publisher and their advisers; what is reported is only that the "
+        "page does not appear to have one.",
+    ),
+    "fin-advisory-registration-not-stated": (
+        "attention",
+        "The page gives recommendations without stating a registration. Many "
+        "publishers state theirs as a matter of course; whether this one must "
+        "is not something a page can be read for.",
+    ),
+    "fin-mutual-fund-risk-statement-missing": (
+        "attention",
+        "The page discusses mutual funds without the market-risk statement "
+        "that Indian fund material customarily carries. Reported as absent "
+        "from the page, not as an obligation unmet.",
+    ),
+    "fin-no-author-attribution": (
+        "review",
+        "No author is identified. For financial writing, who wrote it is part "
+        "of what makes it credible to a reader and to a search engine judging "
+        "whether the page has anybody behind it.",
+    ),
+    "fin-no-content-date": (
+        "review",
+        "No publication or update date is visible. A reader cannot tell "
+        "whether a view on a company is current or three years old.",
+    ),
+    "fin-content-date-stale": (
+        "review",
+        "The page carries a date, and it is old enough that the numbers in it "
+        "are probably no longer the numbers. The page may still be right; it "
+        "is worth a look rather than a rewrite.",
+    ),
+    "fin-quote-without-as-of-timestamp": (
+        "review",
+        "A price or level appears with no 'as of' time beside it. A quote "
+        "without a timestamp is a number a reader has no way to date.",
+    ),
+    "fin-instrument-without-structured-data": (
+        "review",
+        "The page is about one instrument and carries no JSON-LD, so nothing "
+        "on it tells a machine which company, fund or publisher it concerns. "
+        "Not about a rich result - Google publishes none for share prices - "
+        "but about answer engines being able to tell what the page is about.",
+    ),
+}
+
+
+# The compliance-adjacent ones. These are flags for a person to read and
+# decide on; nothing in this product asserts that a page complies with any
+# rule or breaks one, and the API says so beside every one of them.
+FLAG_ONLY = frozenset(
+    {
+        "fin-promissory-return-language",
+        "fin-advice-without-disclaimer",
+        "fin-advisory-registration-not-stated",
+        "fin-mutual-fund-risk-statement-missing",
+    }
+)
+
+
 CHECKS = (
     check_promissory_language,
     check_advice_without_disclaimer,
@@ -423,6 +502,8 @@ CHECKS = (
 
 __all__ = [
     "ADVICE_TERMS",
+    "CATALOGUE",
+    "FLAG_ONLY",
     "CHECKS",
     "DISCLAIMER_TERMS",
     "MUTUAL_FUND_TERMS",

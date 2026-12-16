@@ -34,6 +34,7 @@ finally be exposed to the people it is for.
 | 16. Site lifecycle | **done** (change the schedule, retire a site, get the slot back) |
 | 17. The activity trail | **done** (16 recorded acts; the actor outlives the actor) |
 | 18. Leaving | **done** (export everything, close the account; purge is an operator act) |
+| 19. The catalogue | **done** (58 checks published; the framing rule is now a test) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -398,6 +399,41 @@ facts. Collapsing them into one number would be the service inferring how big a
 site is and presenting it as measured. `is_heuristic` survives to the API for
 the same reason: a display or editorial judgement must not reach a caller
 labelled simply as a problem.
+
+## What we check, and what we will not claim
+
+`GET /checks` — every check, what it looks for, filterable by `source` and
+`flag_only`. Authenticated, any role: it holds no tenant data, but a prospect
+asking what we check should be reading the website, and an unauthenticated
+route is a surface maintained forever to save somebody a sign-up.
+
+**58 checks**: 47 from the vendored engine, 1 security check, 9 of ours, and 1
+that is about us. Almost no new prose — the engine already carried a
+description per check in a dict nobody exposed, and `engine_ext` now carries
+ours in the same shape beside the functions. `app/catalogue.py` merges them and
+adds the two things only the product knows: where a check came from, and
+whether it is flag-only.
+
+**`flag_only` is the load-bearing field.** The four compliance-adjacent checks
+read pages in a regulated industry, where whether a page is acceptable depends
+on who published it, what they are selling and which rules bind them — none of
+which can be read off HTML. They report what is present or absent and stop, and
+each one carries the sentence saying so. That sentence travels *with the
+finding*, not just in documentation the caller may not have read.
+
+`FORBIDDEN_CLAIMS` makes the standing rule structural. A test sweeps every
+description and note for the phrases this product does not use about a
+customer's page — "non-compliant", "violates SEBI", "illegal", "will rank". It
+is a test fixture rather than a display-time filter: a check that wants to say
+one of these should fail the suite and be rewritten, not be quietly edited on
+the way out.
+
+**Findings now say what their check is.** `GET /sites/{id}/findings` carries
+`means`, `flag_only` and `note` per row. An uncatalogued id gets `means: null`
+rather than "no description available" — a gap is worth seeing, not papering
+over. `engine-ext-check-failed` is catalogued too, because `engine_ext` turns a
+crashing check into a finding rather than losing the page, and the customer
+seeing that id should be told it is our bug and not their page.
 
 ## Leaving
 
