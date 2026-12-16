@@ -28,7 +28,12 @@ from sqlalchemy import select
 
 from app import activity, auth, provisioning, repository
 from app.db import admin_session, tenant_session
-from app.main import RECORDED_WRITES, UNRECORDED_WRITES, app
+from app.main import (
+    RECORDED_READS,
+    RECORDED_WRITES,
+    UNRECORDED_WRITES,
+    app,
+)
 from app.models import Activity, Site
 
 NOW = dt.datetime(2026, 12, 15, 9, 0, tzinfo=dt.timezone.utc)
@@ -387,11 +392,21 @@ class TestEveryWriteIsAccountedFor:
             if hasattr(r, "methods")
             for m in r.methods - {"HEAD", "OPTIONS"}
         }
-        stale = (set(RECORDED_WRITES) | set(UNRECORDED_WRITES)) - paths
+        stale = (
+            set(RECORDED_WRITES) | set(RECORDED_READS) | set(UNRECORDED_WRITES)
+        ) - paths
         assert not stale, f"these map entries name no route: {sorted(stale)}"
 
     def test_the_declared_actions_are_the_whole_vocabulary(self):
-        assert set(RECORDED_WRITES.values()) == set(activity.ACTIONS)
+        """Every action belongs to a route, and every route's action exists.
+
+        `RECORDED_READS` is the second half: milestone 18 added a read worth
+        recording - who took a copy of everything - and a read that records is
+        a thing the maps have to be able to say, or the next one goes
+        undeclared.
+        """
+        declared = set(RECORDED_WRITES.values()) | set(RECORDED_READS.values())
+        assert declared == set(activity.ACTIONS)
 
     def test_the_reasons_for_not_recording_are_written_down(self):
         for route, why in UNRECORDED_WRITES.items():

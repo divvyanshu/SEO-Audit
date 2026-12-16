@@ -33,6 +33,7 @@ finally be exposed to the people it is for.
 | 15. A second person | **done** (invite, list, promote, remove; the last owner stays) |
 | 16. Site lifecycle | **done** (change the schedule, retire a site, get the slot back) |
 | 17. The activity trail | **done** (16 recorded acts; the actor outlives the actor) |
+| 18. Leaving | **done** (export everything, close the account; purge is an operator act) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -397,6 +398,58 @@ facts. Collapsing them into one number would be the service inferring how big a
 site is and presenting it as measured. `is_heuristic` survives to the API for
 the same reason: a display or editorial judgement must not reach a caller
 labelled simply as a problem.
+
+## Leaving
+
+| Route | |
+|---|---|
+| `GET /org/export` | everything, as one JSON document — owner only |
+| `POST /org/close` | stop everything and close the account — owner only |
+
+A customer who cannot get their data out is a customer who stayed because
+leaving was hard.
+
+**The export** is read through `tenant_session`, so row-level security is what
+guarantees the document holds one tenant's rows — `export_org` runs no
+`where org_id = ...` on purpose, since writing one would turn a tenancy
+guarantee into something a function remembers to do.
+
+**A credential is not data you take with you.** It is a key to a door you are
+leaving. The verification token, the API key hashes and the sealed Google
+tokens are withheld; what the document carries instead is that they existed —
+this site was verified, a key called `ci` was made on this date, Search Console
+was connected to this account. The document lists what it withheld and why, and
+a test sweeps the data for every credential prefix.
+
+`TABLES` and `WITHHELD` together name **every column of every exported table**.
+A test walks the models against them, so a column added later cannot default
+into the document (how a secret gets out) nor default out of it (how somebody's
+data quietly stops being theirs).
+
+**Closing is not deleting.** Every row stays: each site is archived, every live
+API key is revoked, the org is marked closed — and the export keeps working, so
+an operator can undo a closure made by mistake. Sessions are deliberately left
+alone, because whoever just closed the account is holding one and still needs
+their data. `confirm` must be the organisation's exact name: this is the one
+act a customer cannot undo themselves.
+
+Afterwards every route refuses the caller with **403 `account_closed`** — not
+401, which would send a signed-in person round the sign-in loop forever trying
+to fix something signing in cannot fix. The check lives in the `current_caller`
+dependency, where no route can forget it, and `CLOSED_ACCOUNT_MAY` is the short
+allowlist: the export, whoami, and the statement. A closure that locked you out
+of your own export would make "export first" advice you had to follow
+perfectly, on the first try, with no second chance.
+
+**Purging** — `python -m app.provisioning --purge <org-id> --confirm "<name>"` —
+is the only thing in the product that destroys data, and it is an operator act.
+It refuses an account that has not been closed first, so destroying is always
+the second step, and it deletes one row and lets the schema's own cascades do
+the rest.
+
+A self-serve button that irreversibly erased the audit trail would be bad for
+both sides: the customer loses the record of what was done on their behalf, and
+so do we.
 
 ## What happened in this organisation
 

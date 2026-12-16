@@ -65,6 +65,9 @@ ACTIONS = {
     "site.verification_rotated": "rotated a site's verification token",
     "site.google_connected": "connected Search Console",
     "run.requested": "asked for a run",
+    # Leaving
+    "org.exported": "took a copy of everything",
+    "org.closed": "closed the account",
     # Findings and proposals
     "finding.ignored": "dismissed a finding",
     "finding.unignored": "put a dismissed finding back",

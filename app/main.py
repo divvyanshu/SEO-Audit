@@ -55,12 +55,12 @@ from urllib.parse import urlsplit
 
 import uuid
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import activity, auth, metering, oauth, proposals, repository, runner
+from app import activity, auth, export, metering, oauth, proposals, repository, runner
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
@@ -251,7 +251,28 @@ def post_audit(request: AuditRequest) -> AuditResponse:
 # ---------------------------------------------------------------------------
 
 
-def current_caller(authorization: Optional[str] = Header(default=None)) -> auth.Caller:
+# What a closed account may still do. Short and deliberate: somebody who has
+# closed an account must still be able to take their data out, see that it is
+# closed, and read what they owe. A closure that also locked them out of their
+# own export would make "export first" advice you had to follow perfectly, on
+# the first try, with no second chance.
+CLOSED_ACCOUNT_MAY = {
+    "GET /org/export",
+    "GET /auth/whoami",
+    "GET /me/statement",
+}
+
+
+def _route_key(request: Request) -> str:
+    """"METHOD /the/registered/path", or "" when there is no matched route."""
+    route = request.scope.get("route")
+    path = getattr(route, "path", None)
+    return f"{request.method} {path}" if path else ""
+
+
+def current_caller(
+    request: Request, authorization: Optional[str] = Header(default=None)
+) -> auth.Caller:
     """The dependency every authenticated route uses.
 
     One answer for every way a credential can be unusable - missing,
@@ -269,7 +290,7 @@ def current_caller(authorization: Optional[str] = Header(default=None)) -> auth.
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
-        return auth.authenticate(authorization)
+        caller = auth.authenticate(authorization)
     except auth.InvalidCredential as exc:
         logger.info("rejected a credential: %s", exc.reason)
         raise HTTPException(
@@ -280,6 +301,29 @@ def current_caller(authorization: Optional[str] = Header(default=None)) -> auth.
             },
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if caller.org_closed:
+        # 403 rather than 401: the credential is fine, the account is not. A
+        # 401 would send a signed-in person round the sign-in loop forever
+        # trying to fix something that signing in cannot fix.
+        #
+        # The allowlist is short and deliberate. Somebody who has closed an
+        # account must still be able to take their data out and see that it
+        # is closed - a closure that also locks you out of your own export
+        # would make "export first" advice you had to follow perfectly, once,
+        # with no second chance.
+        if _route_key(request) not in CLOSED_ACCOUNT_MAY:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "kind": "account_closed",
+                    "message": (
+                        "this account is closed. Its data is still here and "
+                        "GET /org/export still works; talk to us to reopen it."
+                    ),
+                },
+            )
+    return caller
 
 
 def _forbidden(exc: auth.NotPermitted) -> HTTPException:
@@ -1641,8 +1685,18 @@ RECORDED_WRITES = {
     "POST /sites/{site_id}/runs": "run.requested",
     "POST /sites/{site_id}/findings/{fingerprint}/ignore": "finding.ignored",
     "POST /sites/{site_id}/findings/{fingerprint}/unignore": "finding.unignored",
+    "POST /org/close": "org.closed",
     "POST /proposals/{proposal_id}/approve": "proposal.approved",
     "POST /proposals/{proposal_id}/reject": "proposal.rejected",
+}
+
+
+# Routes that change nothing and are recorded anyway. Exactly one so far, and
+# it earns it: "who took a copy of every address, dismissal and reason in this
+# account" is the kind of thing an audit trail exists to answer, and a read
+# can be the most consequential thing somebody does all year.
+RECORDED_READS = {
+    "GET /org/export": "org.exported",
 }
 
 
@@ -1718,3 +1772,100 @@ def org_activity(
             ],
             "actions": sorted(activity.ACTIONS),
         }
+
+
+# ---------------------------------------------------------------------------
+# Leaving.
+# ---------------------------------------------------------------------------
+
+
+class CloseBody(BaseModel):
+    confirm: str
+    reason: str = ""
+
+
+@app.get("/org/export")
+def export_everything(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any]:
+    """Everything this organisation's, as one document.
+
+    Owner only, and signed-in only: this is every colleague's address, every
+    dismissal and every reason anybody wrote, and an API key names an
+    organisation rather than a person who can be asked about it afterwards.
+
+    Works on a closed account, deliberately - see `CLOSED_ACCOUNT_MAY`.
+
+    No credential is in it. The verification token, the key hashes and the
+    sealed Google tokens are withheld, and what the document carries instead is
+    that they existed: this site was verified, a key called "ci" was made on
+    this date, Search Console was connected to this account. A credential is a
+    key to a door you are leaving.
+    """
+    try:
+        caller.require_user("exporting the account")
+        caller.require_role("owner")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        document = export.export_org(session)
+        # Recorded in the trail, which is itself in the document - so the line
+        # appears in the next export rather than this one. That is the honest
+        # ordering: a document cannot contain the record of its own creation.
+        activity.record(
+            session,
+            caller=caller,
+            action="org.exported",
+            subject=document["organisation"]["name"],
+            detail={"counts": document["counts"]},
+        )
+    return document
+
+
+@app.post("/org/close")
+def close_account(
+    body: CloseBody, caller: auth.Caller = Depends(current_caller)
+) -> dict[str, Any]:
+    """Stop everything and close the account. Owner only.
+
+    Not a deletion. Every row stays, the export keeps working, and an operator
+    can undo it; `python -m app.provisioning --purge` is the separate act that
+    destroys the data. A self-serve button that irreversibly erased the audit
+    trail would be bad for both sides of the relationship.
+
+    `confirm` has to be the organisation's own name. This is the one act a
+    customer cannot undo themselves, so it asks them to type something only
+    somebody who meant it would type - and the 409 for a wrong confirmation
+    says what to type, because this is a guard against a mis-click, not a
+    password.
+    """
+    try:
+        caller.require_user("closing the account")
+        caller.require_role("owner")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+
+    with tenant_session(caller.org_id) as session:
+        try:
+            stopped = repository.close_org(session, confirm=body.confirm)
+        except repository.NotClosable as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"kind": "not_closable", "message": str(exc)},
+            )
+        # Written while the session can still write: after this transaction
+        # commits, every route but the export refuses this caller.
+        activity.record(
+            session,
+            caller=caller,
+            action="org.closed",
+            detail={"reason": body.reason, **stopped},
+        )
+    return {
+        "status": "closed",
+        **stopped,
+        "note": (
+            "Nothing is scheduled and no key works any more. Your data is "
+            "still here: GET /org/export keeps working, and talking to us can "
+            "reopen the account."
+        ),
+    }

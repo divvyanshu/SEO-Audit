@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app import crypto, metering, oauth, proposals, verification
 from app.findings import AuditResult
 from app.models import (
+    ApiKey,
     Finding,
     Org,
     FindingState,
@@ -561,6 +562,66 @@ def restore_site(
     site.archived_at = None
     session.flush()
     return site
+
+
+class NotClosable(Exception):
+    """The confirmation did not match, or the account is already closed."""
+
+
+def close_org(
+    session: Session,
+    *,
+    confirm: str,
+    now: Optional[datetime] = None,
+) -> dict[str, int]:
+    """Stop everything for this org and mark it closed. Returns what it stopped.
+
+    Closing is not deleting. Every row stays, so the export still works
+    afterwards and an operator can undo a mistake; `provisioning.purge_org`
+    is the separate, deliberate act that destroys the data. A self-serve
+    button that irreversibly erased the audit trail would be bad for both
+    sides: the customer loses the record of what was done on their behalf,
+    and so do we.
+
+    What stopping means, concretely, is that nothing can run and nothing can
+    be charged for. Each site is archived - which `claim_due_sites` already
+    treats as overriding both ways of being due - and every live API key is
+    revoked, because a key is how an automation keeps working after the
+    person who set it up has stopped paying attention.
+
+    Sessions are not touched here. Whoever just closed the account is holding
+    one, and they still need the export.
+
+    `confirm` must be the organisation's own name. A closure is the one act in
+    this product that cannot be undone by the customer themselves, so it asks
+    them to type something only somebody who meant it would type.
+    """
+    moment = now or _now()
+    org = session.scalars(select(Org)).first()
+    if org is None:  # pragma: no cover - RLS always yields the caller's org
+        raise NotClosable("no organisation in this session")
+    if org.is_closed:
+        raise NotClosable("this account is already closed")
+    if (confirm or "").strip() != org.name:
+        raise NotClosable(
+            "type the organisation's name exactly to confirm closing it"
+        )
+
+    sites = list(
+        session.scalars(select(Site).where(Site.archived_at.is_(None))).all()
+    )
+    for site in sites:
+        archive_site(session, site, now=moment)
+
+    keys = list(
+        session.scalars(select(ApiKey).where(ApiKey.revoked_at.is_(None))).all()
+    )
+    for key in keys:
+        key.revoked_at = moment
+
+    org.closed_at = moment
+    session.flush()
+    return {"sites_archived": len(sites), "keys_revoked": len(keys)}
 
 
 def rotate_verify_token(session: Session, site: Site) -> Site:

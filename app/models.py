@@ -51,7 +51,29 @@ class Org(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
-    sites: Mapped[list["Site"]] = relationship(back_populates="org")
+    # Set when the customer closes the account. Closing is not deleting:
+    # everything stops - schedules, credentials, sessions - and the rows stay,
+    # so the export still works and an operator can undo a mistake. Deleting
+    # for real is `provisioning.purge_org`, a separate and deliberate act.
+    #
+    # A self-serve button that irreversibly destroyed the audit trail would be
+    # bad for both sides of the relationship: the customer loses the record of
+    # what was done on their behalf, and so do we.
+    closed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True)
+    )
+
+    @property
+    def is_closed(self) -> bool:
+        return self.closed_at is not None
+
+    # `passive_deletes` so the ORM leaves deletion to the database. Without
+    # it, deleting an org loads this collection and nulls each site's
+    # `org_id`, which a NOT NULL column refuses - the `ON DELETE CASCADE`
+    # never gets a turn. See `provisioning._delete_org`.
+    sites: Mapped[list["Site"]] = relationship(
+        back_populates="org", passive_deletes=True
+    )
 
 
 class User(Base):

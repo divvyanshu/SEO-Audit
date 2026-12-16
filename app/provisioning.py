@@ -46,6 +46,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from sqlalchemy import delete
 from sqlalchemy import func as sa_func
 from sqlalchemy import select
 
@@ -371,15 +372,87 @@ def _create_sites(
 
 
 def _delete_org(org_id: uuid.UUID) -> None:
+    """One DELETE, and the database cascades.
+
+    Deliberately a Core statement rather than `session.delete(org)`. The ORM
+    delete loads the relationship and nulls each child's `org_id` instead of
+    letting the `ON DELETE CASCADE` fire - which fails outright against a
+    NOT NULL column, as it did the first time this was asked to remove an org
+    that actually had a site under it. The rollback path that used to be its
+    only caller never had one.
+
+    Issuing the DELETE directly means the schema's own cascades do the work,
+    which is the point of having declared them: this function cannot fall
+    behind a table added later.
+    """
     with admin_session() as session:
-        org = session.get(Org, org_id)
-        if org is not None:
-            session.delete(org)
+        session.execute(delete(Org).where(Org.id == org_id))
 
 
 # ---------------------------------------------------------------------------
 # Looking at what exists
 # ---------------------------------------------------------------------------
+
+
+class NotPurgeable(Exception):
+    """This org cannot be destroyed yet, and the message says what is missing."""
+
+
+def purge_org(org_id: uuid.UUID, *, confirm: str) -> dict[str, Any]:
+    """Destroy one organisation's data for good. The only thing here that does.
+
+    An operator act, not a route, and the only irreversible one in the whole
+    product. The customer-facing act is `POST /org/close`, which stops
+    everything and keeps the rows - so the export still works and a closure
+    made by mistake can be undone.
+
+    Two gates, both annoying on purpose:
+
+    * the account must already be closed, so purging is always the second step
+      and never a slip while looking at a live customer;
+    * `confirm` must be the organisation's exact name, as typed in the
+      closure.
+
+    What it deletes is the org row. Everything else goes with it through the
+    `ON DELETE CASCADE` on every child table - which is the point of having
+    declared them that way, rather than this function knowing the schema and
+    falling behind it. `activity.site_id` is `SET NULL`, but the activity rows
+    are themselves children of the org, so they go too.
+    """
+    with admin_session() as session:
+        org = session.get(Org, org_id)
+        if org is None:
+            raise LookupError(f"org {org_id} not found")
+        name = org.name
+        if not org.is_closed:
+            raise NotPurgeable(
+                f"{name!r} is not closed. Closing is the customer's act and "
+                "comes first; purge destroys what closing kept."
+            )
+        if (confirm or "").strip() != name:
+            raise NotPurgeable(
+                "type the organisation's exact name to confirm destroying it"
+            )
+        closed_at = org.closed_at
+
+    # Counted before the delete, so the operator is told what went rather than
+    # being told "done" about an unknown quantity.
+    counts = {}
+    with tenant_session(org_id) as session:
+        from app import export as export_module
+
+        for label, (model, _columns) in export_module.TABLES.items():
+            if label == "organisation":
+                continue
+            counts[label] = len(session.scalars(select(model)).all())
+
+    _delete_org(org_id)
+    return {
+        "org_id": str(org_id),
+        "name": name,
+        "closed_at": closed_at.isoformat() if closed_at else None,
+        "deleted": counts,
+    }
 
 
 def tenant_summary(org_id: uuid.UUID, *, now: Optional[datetime] = None) -> dict[str, Any]:
@@ -478,6 +551,17 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--hour", type=int, default=3, help="UTC hour to run at")
     parser.add_argument("--pages-budget", type=int, default=None)
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument(
+        "--purge",
+        metavar="ORG_ID",
+        help=(
+            "destroy a closed organisation's data for good. Irreversible; "
+            "requires --confirm with the organisation's exact name"
+        ),
+    )
+    parser.add_argument(
+        "--confirm", help="the organisation's exact name, for --purge"
+    )
     return parser
 
 
@@ -488,6 +572,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.list:
         tenants = list_tenants()
         print(json.dumps(tenants, indent=2) if args.json else _render_list(tenants))
+        return 0
+
+    if args.purge:
+        try:
+            result = purge_org(uuid.UUID(args.purge), confirm=args.confirm or "")
+        except (LookupError, NotPurgeable, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(
+            json.dumps(result, indent=2)
+            if args.json
+            else f"destroyed {result['name']!r} and {sum(result['deleted'].values())} rows"
+        )
         return 0
 
     if not args.name or not args.owner:
@@ -544,7 +641,9 @@ __all__ = [
     "main",
     "normalise_email",
     "normalise_origin",
+    "NotPurgeable",
     "provision_tenant",
+    "purge_org",
     "tenant_count",
     "tenant_summary",
 ]

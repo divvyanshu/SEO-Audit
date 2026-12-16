@@ -236,6 +236,12 @@ class Caller:
     email: Optional[str] = None
     role: Optional[str] = None
     expires_at: Optional[datetime] = None
+    # Whether the organisation has been closed. Resolved during
+    # authentication, inside the read it was already doing, so every route
+    # gets the answer without a second query and none of them has to remember
+    # to ask. A closed account that could still be acted on would make closing
+    # a suggestion rather than a decision.
+    org_closed: bool = False
 
     @property
     def names_a_user(self) -> bool:
@@ -296,6 +302,17 @@ def authenticate(token: str, *, now: Optional[datetime] = None) -> Caller:
         return _caller_from_api_key(session, credential_id, secret, moment)
 
 
+def _org_is_closed(session: Session, org_id: uuid.UUID) -> bool:
+    """Read inside the admin session authentication already holds.
+
+    An admin read, like the rest of authentication: there is no tenant to
+    scope to until the caller is resolved, which is the same necessity that
+    makes looking a user up by email at login an admin read.
+    """
+    org = session.get(Org, org_id)
+    return org is not None and org.is_closed
+
+
 def _caller_from_session(
     session: Session, credential_id: str, secret: str, moment: datetime
 ) -> Caller:
@@ -314,6 +331,7 @@ def _caller_from_session(
     row.last_seen_at = moment
     return Caller(
         org_id=row.org_id,
+        org_closed=_org_is_closed(session, row.org_id),
         kind="session",
         credential_id=row.id,
         user_id=user.id,
@@ -337,6 +355,7 @@ def _caller_from_api_key(
     row.last_used_at = moment
     return Caller(
         org_id=row.org_id,
+        org_closed=_org_is_closed(session, row.org_id),
         kind="api_key",
         credential_id=row.id,
         user_id=None,
