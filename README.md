@@ -36,6 +36,7 @@ finally be exposed to the people it is for.
 | 18. Leaving | **done** (export everything, close the account; purge is an operator act) |
 | 19. The catalogue | **done** (58 checks published; the framing rule is now a test) |
 | 19a. Audit fix | **done** (sign-in refuses honestly with no mail provider) |
+| 20. Partial answers | **done** (counts come from SQL; every list says if there is more) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -435,6 +436,45 @@ rather than "no description available" — a gap is worth seeing, not papering
 over. `engine-ext-check-failed` is catalogued too, because `engine_ext` turns a
 crashing check into a finding rather than losing the page, and the customer
 seeing that id should be told it is our bug and not their page.
+
+## An answer says when it is partial
+
+Three list routes carried a `limit` and the rest carried none, but the real
+problem was shared by all of them: **no response said whether it was
+complete**. A caller reading 500 findings could not tell a whole answer from
+the first page of four thousand.
+
+`GET /sites/{id}/findings` went further and built its `counts` by walking the
+page it had just fetched. A site with **601 open findings reported 500 open** —
+not a smaller page of a true answer, a false number, on the customer's main
+screen. A failing test proved it against a real database before anything was
+changed.
+
+That is the one thing this codebase refuses to do anywhere else. Runs carry
+`urls_seen` beside `urls_audited` and a `count_is_lower_bound` flag precisely
+so a number is never quietly smaller than the truth; `GET /sites/{id}/inventory`
+had been making that argument in its docstring the whole time. The lists had
+simply never been held to the same standard.
+
+**Now:** `total` is counted in SQL over the whole filtered set, and every paged
+route answers with `returned`, `total` and `has_more`. The page and its count
+are built from one shared query (`_proposal_query`), because a total taken from
+a differently-filtered query is a worse lie than no total at all.
+
+`LIST_PAGES` and `WHOLE_ANSWER` name **all 17 GET routes** between them, each
+whole answer carrying the reason it is safe to return everything — a plan caps
+how many sites an org has; a silently truncated member list would hide somebody
+who has access; a half-applied changeset is worse than a large one.
+
+The map is not documentation. Each paged route reads its default page size out
+of `LIST_PAGES` **in its signature**, so deleting an entry does not fail a test
+later — the module stops importing and the service does not boot. Milestone
+17's completeness map could be broken and caught; this one cannot be broken.
+
+One deliberate asymmetry: `repository.proposals_for_site` still defaults to
+*no* limit. The route pages, the approval flow does not. A changeset built from
+the first hundred proposals of a larger set would apply part of something a
+person approved as a whole, and a test pins that default.
 
 ## Signing in needs a mail provider, and says so
 

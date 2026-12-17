@@ -1368,21 +1368,55 @@ def record_proposals(
     return out
 
 
+def _proposal_query(site_id: uuid.UUID, status: str | tuple[str, ...] | None):
+    """One place that decides which proposals a caller means.
+
+    Shared by the page and its count so the two cannot drift: a `total` taken
+    from a differently-filtered query is a worse lie than no total at all.
+    """
+    query = select(Proposal).where(Proposal.site_id == site_id)
+    if status is not None:
+        wanted = (status,) if isinstance(status, str) else status
+        query = query.where(Proposal.status.in_(wanted))
+    return query
+
+
 def proposals_for_site(
     session: Session,
     site_id: uuid.UUID,
     *,
     status: str | tuple[str, ...] | None = None,
+    limit: int | None = None,
 ) -> list[Proposal]:
-    query = (
-        select(Proposal)
-        .where(Proposal.site_id == site_id)
-        .order_by(Proposal.url, Proposal.kind, Proposal.created_at)
+    """One page of proposals; `limit=None` for every one.
+
+    `None` rather than a number as the default because the approval flow reads
+    these to act on them, not to show them, and a run that silently skipped
+    the proposals past row 100 would approve part of a set it thought whole.
+    The route passes a page; `app.proposals` does not.
+    """
+    query = _proposal_query(site_id, status).order_by(
+        Proposal.url, Proposal.kind, Proposal.created_at
     )
-    if status is not None:
-        wanted = (status,) if isinstance(status, str) else status
-        query = query.where(Proposal.status.in_(wanted))
+    if limit is not None:
+        query = query.limit(limit)
     return list(session.scalars(query).all())
+
+
+def count_proposals_for_site(
+    session: Session,
+    site_id: uuid.UUID,
+    *,
+    status: str | tuple[str, ...] | None = None,
+) -> int:
+    return int(
+        session.scalar(
+            select(sa_func.count()).select_from(
+                _proposal_query(site_id, status).subquery()
+            )
+        )
+        or 0
+    )
 
 
 def get_proposal(session: Session, proposal_id: uuid.UUID) -> Proposal | None:
@@ -1707,6 +1741,15 @@ def active_run(session: Session, site_id: uuid.UUID) -> Run | None:
     ).first()
 
 
+def count_runs_for_site(session: Session, site_id: uuid.UUID) -> int:
+    return int(
+        session.scalar(
+            select(sa_func.count()).select_from(Run).where(Run.site_id == site_id)
+        )
+        or 0
+    )
+
+
 def runs_for_site(
     session: Session, site_id: uuid.UUID, *, limit: int = 20
 ) -> list[Run]:
@@ -1750,6 +1793,39 @@ def findings_for_site(
             query.order_by(FindingState.first_seen_at).limit(limit)
         ).all()
     )
+
+
+def count_findings_for_site(
+    session: Session,
+    site_id: uuid.UUID,
+    *,
+    status: str | None = None,
+    severity: str | None = None,
+) -> dict[str, int]:
+    """How many findings this site has, by status, for the whole site.
+
+    Counted in SQL over every matching row, which is the point: the route
+    above it used to build this dict by walking the page it had just fetched,
+    so a site with more findings than the page holds reported the page size as
+    its count. A number that is quietly smaller than the truth is the one
+    thing the rest of this codebase goes out of its way not to produce - runs
+    carry `urls_seen` beside `urls_audited`, and a `count_is_lower_bound` flag
+    when even that is partial.
+
+    The same `status` and `severity` filters as `findings_for_site`, so the
+    count describes the set the caller asked about rather than the site as a
+    whole. Ask for open findings and you are told how many open findings
+    there are, not how many findings exist.
+    """
+    query = select(FindingState.status, sa_func.count()).where(
+        FindingState.site_id == site_id
+    )
+    if status is not None:
+        query = query.where(FindingState.status == status)
+    if severity is not None:
+        query = query.where(FindingState.severity == severity)
+    rows = session.execute(query.group_by(FindingState.status)).all()
+    return {row[0]: row[1] for row in rows}
 
 
 # ---------------------------------------------------------------------------

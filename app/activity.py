@@ -28,7 +28,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Mapping, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import Activity, ApiKey, Site
@@ -165,6 +165,25 @@ def _org_id(session: Session, caller: Any) -> uuid.UUID:
     from app.db import current_org
 
     return current_org(session)
+
+
+def count(
+    session: Session,
+    *,
+    site_id: Optional[uuid.UUID] = None,
+    action: Optional[str] = None,
+) -> int:
+    """How many lines match, for the whole trail rather than one page.
+
+    Same filters as `recent`, because a total that counted a different set
+    than the page it accompanies would be worse than no total.
+    """
+    query = select(func.count()).select_from(Activity)
+    if site_id is not None:
+        query = query.where(Activity.site_id == site_id)
+    if action is not None:
+        query = query.where(Activity.action == action)
+    return int(session.scalar(query) or 0)
 
 
 def recent(

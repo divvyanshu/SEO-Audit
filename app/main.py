@@ -112,6 +112,99 @@ def unverified_audit_allowed() -> bool:
     }
 
 
+# ---------------------------------------------------------------------------
+# How much of an answer a route gives, and whether it says so.
+#
+# Milestone 20. Three routes carried a `limit` and the rest carried none, but
+# the problem they shared was worse than the missing ones: no response said
+# whether it was complete. A caller reading 500 findings could not tell a
+# whole answer from the first page of four thousand, and the findings route
+# built its `counts` by walking the page it had just fetched - so a site with
+# 601 open findings reported 500 open. `site_inventory` had been saying the
+# honest version of this all along, with `urls_seen` beside `urls_audited`
+# and a `count_is_lower_bound` flag; the lists had simply never been held to
+# the same standard.
+#
+# Every GET route appears in exactly one of these two maps, and a test walks
+# the real routes against them. A list route cannot be added without somebody
+# deciding what one page of it is, and a route cannot quietly return
+# everything without writing down why that is safe.
+
+# These are not documentation. Each paged route reads its own default page
+# size out of this map in its signature, so deleting an entry does not make a
+# test fail later - it stops the module importing, and the service does not
+# boot. That is the strongest version of a completeness map this codebase has:
+# milestone 17's could be broken and caught by a test, this one cannot be
+# broken at all.
+#
+# route key -> (default page, largest page a caller may ask for)
+LIST_PAGES: dict[str, tuple[int, int]] = {
+    # The main screen. Grows with pages crawled times checks run, so this is
+    # the one that reaches thousands on an ordinary site.
+    "GET /sites/{site_id}/findings": (500, 1000),
+    # Append-only, so it grows forever by definition.
+    "GET /org/activity": (50, 200),
+    # One row per run, kept for history.
+    "GET /sites/{site_id}/runs": (20, 100),
+    # One per generated edit, across every run.
+    "GET /sites/{site_id}/proposals": (100, 500),
+}
+
+# route key -> why the whole answer is the right answer
+WHOLE_ANSWER: dict[str, str] = {
+    # Not lists at all: one record, or a fixed document.
+    "GET /health": "one status record",
+    "GET /auth/whoami": "one caller: whoever holds this credential",
+    "GET /me/notifications": "one person's preferences",
+    "GET /me/statement": "one period's figures",
+    "GET /sites/{site_id}/verification": "one site's verification record",
+    "GET /oauth/google/callback": "a browser redirect, not a listing",
+    "GET /checks": "the catalogue: 58 entries fixed at release, not per-tenant",
+    # Lists that a plan or the shape of the data already bounds.
+    "GET /me/sites": "a plan caps how many sites an org may have",
+    "GET /org/members": "an organisation's people, and a silently truncated "
+    "member list would hide somebody who has access",
+    "GET /auth/api-keys": "the same, for credentials: a key missing from the "
+    "list is a key nobody revokes",
+    "GET /sites/{site_id}/inventory": "URL patterns, not URLs - the pattern "
+    "layer exists precisely so this stays small, and it already reports "
+    "urls_seen, urls_audited and count_is_lower_bound",
+    # Deliberately everything, and dangerous to truncate.
+    "GET /sites/{site_id}/changeset": "a half-applied changeset is worse than "
+    "a large one: a caller acting on page one would apply part of a set it "
+    "believed was whole",
+    "GET /org/export": "the whole point is that it is everything (milestone 18)",
+}
+
+
+def page_size(route_key: str, asked: int) -> int:
+    """Clamp what a caller asked for to what this route will serve.
+
+    Clamped rather than refused: a caller asking for 5,000 rows wants as many
+    as it can get, and a 422 teaches it nothing it could not learn from the
+    `returned` field. Asking for zero or less is the one case worth reading as
+    a mistake rather than an intention, so it gets one row, not none.
+    """
+    default, largest = LIST_PAGES[route_key]
+    if asked is None:
+        return default
+    return max(1, min(asked, largest))
+
+
+def paged(rows: list[Any], *, total: int, key: str) -> dict[str, Any]:
+    """The envelope every paged route answers with.
+
+    `total` is counted in SQL over the whole filtered set, never derived from
+    `rows`, which is the mistake this milestone exists to correct.
+    """
+    return {
+        key: rows,
+        "returned": len(rows),
+        "total": total,
+        "has_more": total > len(rows),
+    }
+
+
 class AuditRequest(BaseModel):
     url: str = Field(..., description="Absolute http(s) URL of the page to audit.")
 
@@ -628,14 +721,21 @@ def _site_or_404(session, site_id: uuid.UUID):
 def site_proposals(
     site_id: uuid.UUID,
     status: Optional[str] = None,
+    limit: int = LIST_PAGES["GET /sites/{site_id}/proposals"][0],
     caller: auth.Caller = Depends(current_caller),
 ) -> dict[str, Any]:
     with tenant_session(caller.org_id) as session:
         _site_or_404(session, site_id)
+        size = page_size("GET /sites/{site_id}/proposals", limit)
         rows = repository.proposals_for_site(
+            session, site_id, status=status or None, limit=size
+        )
+        total = repository.count_proposals_for_site(
             session, site_id, status=status or None
         )
-        return {"proposals": [_proposal_out(row) for row in rows]}
+        return paged(
+            [_proposal_out(row) for row in rows], total=total, key="proposals"
+        )
 
 
 def _decide(
@@ -1180,15 +1280,15 @@ def request_run(
 @app.get("/sites/{site_id}/runs")
 def site_runs(
     site_id: uuid.UUID,
-    limit: int = 20,
+    limit: int = LIST_PAGES["GET /sites/{site_id}/runs"][0],
     caller: auth.Caller = Depends(current_caller),
 ) -> dict[str, Any]:
     with tenant_session(caller.org_id) as session:
         _site_or_404(session, site_id)
-        rows = repository.runs_for_site(
-            session, site_id, limit=max(1, min(limit, 100))
-        )
-        return {"runs": [_run_out(row) for row in rows]}
+        size = page_size("GET /sites/{site_id}/runs", limit)
+        rows = repository.runs_for_site(session, site_id, limit=size)
+        total = repository.count_runs_for_site(session, site_id)
+        return paged([_run_out(row) for row in rows], total=total, key="runs")
 
 
 @app.get("/sites/{site_id}/findings")
@@ -1196,7 +1296,7 @@ def site_findings(
     site_id: uuid.UUID,
     status: Optional[str] = None,
     severity: Optional[str] = None,
-    limit: int = 500,
+    limit: int = LIST_PAGES["GET /sites/{site_id}/findings"][0],
     caller: auth.Caller = Depends(current_caller),
 ) -> dict[str, Any]:
     """What is wrong with this site, as a lifecycle rather than a snapshot.
@@ -1213,13 +1313,24 @@ def site_findings(
             site_id,
             status=status or None,
             severity=severity or None,
-            limit=max(1, min(limit, 1000)),
+            limit=page_size("GET /sites/{site_id}/findings", limit),
         )
-        counts: dict[str, int] = {}
-        for row in rows:
-            counts[row.status] = counts.get(row.status, 0) + 1
+        # Counted in SQL across the whole site, not by walking the page that
+        # was just fetched. Until milestone 20 this dict was built from
+        # `rows`, so a site with more findings than one page holds reported
+        # the page size as its count: 601 open findings read as 500 open.
+        counts = repository.count_findings_for_site(
+            session,
+            site_id,
+            status=status or None,
+            severity=severity or None,
+        )
         return {
-            "findings": [_finding_out(row) for row in rows],
+            **paged(
+                [_finding_out(row) for row in rows],
+                total=sum(counts.values()),
+                key="findings",
+            ),
             "counts": counts,
         }
 
@@ -1795,7 +1906,7 @@ UNRECORDED_WRITES = {
 def org_activity(
     site_id: Optional[uuid.UUID] = None,
     action: Optional[str] = None,
-    limit: int = 50,
+    limit: int = LIST_PAGES["GET /org/activity"][0],
     caller: auth.Caller = Depends(current_caller),
 ) -> dict[str, Any]:
     """What has been done in this organisation, newest first.
@@ -1818,10 +1929,13 @@ def org_activity(
         if site_id is not None:
             _site_or_404(session, site_id)
         rows = activity.recent(
-            session, site_id=site_id, action=action, limit=max(1, min(limit, 200))
+            session,
+            site_id=site_id,
+            action=action,
+            limit=page_size("GET /org/activity", limit),
         )
-        return {
-            "activity": [
+        total = activity.count(session, site_id=site_id, action=action)
+        lines = [
                 {
                     "at": row.created_at.isoformat(),
                     "actor": row.actor_label,
@@ -1836,8 +1950,10 @@ def org_activity(
                     "site_id": str(row.site_id) if row.site_id else None,
                     "site_origin": row.site_origin,
                 }
-                for row in rows
-            ],
+            for row in rows
+        ]
+        return {
+            **paged(lines, total=total, key="activity"),
             "actions": sorted(activity.ACTIONS),
         }
 
