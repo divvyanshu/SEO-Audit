@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
-from app import auth, oauth, repository
+from app import auth, backlinks, oauth, repository
 from app.db import admin_session, tenant_session
 from app.findings import AuditResult, Finding, fingerprint
 from app.models import TENANT_KEY, TENANT_TABLES, Finding as FindingRow, Site
@@ -107,6 +107,19 @@ def seeded(two_orgs):
                 dedupe_key=f"digest:{site_id}:2026-W50",
                 recipient=f"owner@{label}.example.in",
                 subject=f"{label}.example.in: 1 new SEO issue",
+            )
+
+            # An uploaded links export, so the off-page tables hold rows for
+            # both orgs too. One tenant's backlink profile is commercially
+            # sensitive in its own right: it names who will link to them.
+            repository.record_backlink_import(
+                session,
+                site_id=site_id,
+                source="gsc_export",
+                rows=backlinks.parse_export(
+                    "Site,Linking pages\n"
+                    f"partner-of-{label}.example.in,42\n"
+                ),
             )
 
         # A sign-in code, the session it was spent for, and an API key. Seeded

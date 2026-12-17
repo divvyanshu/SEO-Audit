@@ -37,6 +37,7 @@ finally be exposed to the people it is for.
 | 19. The catalogue | **done** (58 checks published; the framing rule is now a test) |
 | 19a. Audit fix | **done** (sign-in refuses honestly with no mail provider) |
 | 20. Partial answers | **done** (counts come from SQL; every list says if there is more) |
+| 21. Off-page | **done** (links imported from the customer's GSC export; reclamation; flags) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -436,6 +437,61 @@ rather than "no description available" — a gap is worth seeing, not papering
 over. `engine-ext-check-failed` is catalogued too, because `engine_ext` turns a
 crashing check into a finding rather than losing the page, and the customer
 seeing that id should be told it is our bug and not their page.
+
+## Who links to this site
+
+The first thing in this product about the rest of the web, built under a hard
+constraint: **this service cannot discover a backlink.** It has no index, it
+cannot crawl the web, and `engine/url_safety.py` exists to keep every fetch
+narrow and ownership-verified — the opposite of a crawler.
+
+Search Console knows. Its API does not say: the Links report is the web
+interface only, with a CSV export ([Google's own
+docs](https://support.google.com/webmasters/answer/9049606?hl=en); the
+December 2026 API additions still don't cover links). So the data arrives the
+one authorised way it can — the customer exports it and uploads it. No
+scraping, no third party, nothing fetched we were not invited to fetch.
+
+**What the export actually is:** three aggregate reports — top linking sites,
+top linked pages, top linking text — each a key and a count. None pairs a
+source URL with a target URL, so `BacklinkRow` stores those three shapes as
+they are. Reconstructing per-link rows would be inventing data the export does
+not contain, which is the same sin as milestone 20's count-from-a-page.
+
+**The useful part: reclamation.** `POST /sites/{id}/backlinks/reclaim` fetches
+the linked pages and reports the ones that 404, redirect or cannot be reached,
+ordered by how many links are at stake. Someone linked to a page, the page
+died, the link is doing nothing. That needs no index and no third party — the
+linked pages are the customer's own, on a site already verified.
+
+**The security boundary.** The upload is a list of URLs this service then
+fetches, which is the shape of request that earns a product an SSRF advisory.
+Three gates: the host must match the verified origin **exactly** (a subdomain
+is not a match — ownership was proved for one origin), `url_safety` refuses
+private addresses, and the site must be verified at all. Rows that are not
+this site's are counted and reported in `skipped_not_this_site`, because
+silence would read as all clear. Two mutation tests exist solely to keep that
+filter honest.
+
+**Flags, not verdicts.** Concentration and promotional anchor text are
+reported as `observed` plus `decide`, never as a judgement. Whether a link
+profile is a problem depends on the industry, the site's age and what its
+competitors look like — none of which is in a CSV. A test sweeps every flag
+for "spam", "penalised", "unnatural", "toxic", "disavow".
+
+**What it deliberately will not do:** place links. Not comments, forum
+profiles, Web 2.0 properties, private blog networks or paid marketplaces.
+That is link spam under Google's policies, it is the fastest route to a manual
+action on exactly the regulated financial sites this vertical serves, and it
+would mean writing to sites the customer does not own. `TestItDoesNotPlaceLinks`
+is a test rather than a paragraph, so a later contributor who adds a poster has
+to delete it to ship.
+
+`SOURCES` is the seam: a paid index (DataForSEO, Ahrefs, Majestic) adds its
+name there when competitor gap analysis is worth paying for. It is declared
+rather than assumed because an index measures a different thing from Search
+Console, and a profile mixing the two with no column saying which is which is
+a number nobody can check.
 
 ## An answer says when it is partial
 

@@ -60,7 +60,8 @@ from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import activity, auth, catalogue, export, metering, oauth, proposals
+from app import activity, auth, backlinks, catalogue, export, metering, oauth
+from app import proposals
 from app import repository, runner
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
@@ -148,6 +149,9 @@ LIST_PAGES: dict[str, tuple[int, int]] = {
     "GET /sites/{site_id}/runs": (20, 100),
     # One per generated edit, across every run.
     "GET /sites/{site_id}/proposals": (100, 500),
+    # One row per linking domain, linked page or anchor phrase in an upload.
+    # A large site's export runs to thousands of rows.
+    "GET /sites/{site_id}/backlinks/rows": (200, 1000),
 }
 
 # route key -> why the whole answer is the right answer
@@ -174,6 +178,8 @@ WHOLE_ANSWER: dict[str, str] = {
     "a large one: a caller acting on page one would apply part of a set it "
     "believed was whole",
     "GET /org/export": "the whole point is that it is everything (milestone 18)",
+    "GET /sites/{site_id}/backlinks": "one summary of the latest upload, with "
+    "its own top-ten lists already bounded",
 }
 
 
@@ -1865,6 +1871,7 @@ RECORDED_WRITES = {
     "POST /sites/{site_id}/findings/{fingerprint}/ignore": "finding.ignored",
     "POST /sites/{site_id}/findings/{fingerprint}/unignore": "finding.unignored",
     "POST /org/close": "org.closed",
+    "POST /sites/{site_id}/backlinks/imports": "backlinks.imported",
     "POST /proposals/{proposal_id}/approve": "proposal.approved",
     "POST /proposals/{proposal_id}/reject": "proposal.rejected",
 }
@@ -1892,6 +1899,10 @@ UNRECORDED_WRITES = {
     # Observes DNS and records what it found. The act is the world's, not the
     # caller's; `site.verification_rotated` covers the part a person does.
     "POST /sites/{site_id}/verification/check": "observation",
+    # Fetches the site's own linked pages and reports their status. Stores
+    # nothing and changes nothing, so there is no act to record - the same
+    # reasoning as the verification check above it.
+    "POST /sites/{site_id}/backlinks/reclaim": "observation",
     # Your own inbox, nobody else's business. A line saying somebody turned
     # the weekly email off is surveillance of a personal preference, not a
     # record of something done to the account.
@@ -2090,4 +2101,256 @@ def list_checks(
         "counts": catalogue.summary(),
         "classes": list(catalogue.CLASSES),
         "engine_commit": vendor_commit(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Off-page: who links to this site.
+#
+# This service cannot discover a backlink. It has no index, it cannot crawl the
+# web, and `engine/url_safety.py` exists to keep every fetch narrow and
+# ownership-verified, which is the opposite of a crawler. Search Console knows,
+# and its API does not say - the Links report is the web interface only, with a
+# CSV export - so the data arrives the one authorised way it can: the customer
+# exports it and uploads it.
+#
+# The CSV is taken as a string in the body rather than a file upload because a
+# multipart parser is a dependency this project does not have, and a dependency
+# added for convenience is still a dependency.
+
+
+class BacklinkImportBody(BaseModel):
+    csv: str = Field(..., max_length=4_000_000)
+    source: str = Field(default="gsc_export", max_length=40)
+    kind: Optional[str] = Field(default=None, max_length=40)
+    exported_at: Optional[datetime] = None
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+@app.post("/sites/{site_id}/backlinks/imports", status_code=201)
+def import_backlinks(
+    site_id: uuid.UUID,
+    body: BacklinkImportBody,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Upload one exported Search Console links report.
+
+    Any role, API keys included: this is the customer handing us their own
+    data about their own site, and a member who can read findings can
+    reasonably supply the file they were asked for. It is recorded in the
+    activity trail, so who uploaded what is answerable either way.
+
+    Each upload is kept as its own import rather than replacing the last.
+    Two exports a month apart are two observations, and whether a profile is
+    growing or shrinking is the only thing that makes this data worth having.
+    """
+    if body.source not in backlinks.SOURCES:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "kind": "unknown_source",
+                "message": f"unknown source: {body.source}",
+                "known": sorted(backlinks.SOURCES),
+            },
+        )
+    try:
+        rows = backlinks.parse_export(body.csv, kind=body.kind)
+    except backlinks.BacklinkParseError as exc:
+        # 422 and the parser's own words. It says which columns it saw and
+        # which three reports it would accept, which is the only useful thing
+        # to tell somebody who exported the wrong screen.
+        raise HTTPException(
+            status_code=422,
+            detail={"kind": "unreadable_export", "message": str(exc)},
+        )
+    if not rows:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "kind": "empty_export",
+                "message": "the file parsed but held no rows",
+            },
+        )
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        record = repository.record_backlink_import(
+            session,
+            site_id=site_id,
+            source=body.source,
+            rows=rows,
+            exported_at=body.exported_at,
+            note=body.note,
+        )
+        activity.record(
+            session,
+            caller=caller,
+            action="backlinks.imported",
+            subject=body.source,
+            detail={"rows": len(rows), "counts": record.row_counts},
+            site_id=site_id,
+            site=site,
+        )
+        return {
+            "import_id": str(record.id),
+            "source": record.source,
+            "rows": len(rows),
+            "counts": record.row_counts,
+        }
+
+
+@app.get("/sites/{site_id}/backlinks")
+def site_backlinks(
+    site_id: uuid.UUID,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """What the latest upload says, and what a person should look at.
+
+    Every figure here is "as reported by the export", and the response says so
+    in `measured_by`. This product did not observe a single one of these links
+    and will not present somebody else's count as its own measurement.
+    """
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        record = repository.latest_backlink_import(session, site_id)
+        if record is None:
+            return {
+                "import": None,
+                "profile": None,
+                "risks": [],
+                "how_to_get_one": (
+                    "Search Console > Links > export 'Top linking sites', "
+                    "'Top linked pages' or 'Top linking text', then POST the "
+                    "file to /sites/{site_id}/backlinks/imports."
+                ),
+            }
+        rows = [
+            backlinks.ParsedRow(
+                kind=row.kind, key=row.key, links=row.links, sites=row.sites
+            )
+            for row in repository.backlink_rows(session, import_id=record.id)
+        ]
+        return {
+            "import": {
+                "id": str(record.id),
+                "source": record.source,
+                "source_means": backlinks.SOURCES[record.source],
+                "imported_at": record.imported_at.isoformat(),
+                "exported_at": (
+                    record.exported_at.isoformat() if record.exported_at else None
+                ),
+                "counts": record.row_counts,
+                "note": record.note,
+            },
+            # Said plainly, because every other number this API returns was
+            # measured by this service and these were not.
+            "measured_by": "the customer's Search Console export, not by us",
+            "profile": backlinks.profile(rows),
+            "risks": backlinks.risks(rows),
+        }
+
+
+@app.get("/sites/{site_id}/backlinks/rows")
+def site_backlink_rows(
+    site_id: uuid.UUID,
+    kind: Optional[str] = None,
+    limit: int = LIST_PAGES["GET /sites/{site_id}/backlinks/rows"][0],
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """The uploaded rows themselves, paged (milestone 20)."""
+    if kind is not None and kind not in backlinks.KINDS:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "kind": "unknown_kind",
+                "message": f"unknown report kind: {kind}",
+                "known": list(backlinks.KINDS),
+            },
+        )
+    with tenant_session(caller.org_id) as session:
+        _site_or_404(session, site_id)
+        record = repository.latest_backlink_import(session, site_id)
+        if record is None:
+            return paged([], total=0, key="rows")
+        size = page_size("GET /sites/{site_id}/backlinks/rows", limit)
+        rows = repository.backlink_rows(
+            session, import_id=record.id, kind=kind, limit=size
+        )
+        total = repository.count_backlink_rows(
+            session, import_id=record.id, kind=kind
+        )
+        return paged(
+            [
+                {
+                    "kind": row.kind,
+                    "key": row.key,
+                    "links": row.links,
+                    "linking_sites": row.sites,
+                }
+                for row in rows
+            ],
+            total=total,
+            key="rows",
+        )
+
+
+@app.post("/sites/{site_id}/backlinks/reclaim")
+def reclaim_backlinks(
+    site_id: uuid.UUID,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Which linked pages no longer answer, so their links are being wasted.
+
+    The one piece of off-page work this product can do end to end without a
+    third party: the linked pages are the customer's own, the site's ownership
+    is already verified, and fetching them is what this service is for.
+
+    Requires a verified site. Not because the fetch is dangerous - the URLs are
+    filtered to the site's own host first, and `url_safety` refuses private
+    addresses - but because the URLs come out of a file somebody uploaded, and
+    "fetch this list of URLs" is the shape of request that deserves every gate
+    already built rather than a new exception to them.
+    """
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        if site.verified_at is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "not_verified",
+                    "message": (
+                        f"{site.origin} has never been verified; nothing is "
+                        "fetched for an unverified site"
+                    ),
+                },
+            )
+        record = repository.latest_backlink_import(session, site_id)
+        if record is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "no_import",
+                    "message": "upload a links export first",
+                },
+            )
+        rows = [
+            backlinks.ParsedRow(
+                kind=row.kind, key=row.key, links=row.links, sites=row.sites
+            )
+            for row in repository.backlink_rows(
+                session, import_id=record.id, kind="linked_page"
+            )
+        ]
+        origin = site.origin
+
+    def status_of(url: str) -> Optional[int]:
+        try:
+            return audit_url(url).status_code
+        except AuditError:
+            # Unreachable is a finding, not an error: a page nobody can fetch
+            # is as useless to a link as a 404, and the caller is told which.
+            return None
+
+    return {
+        "import_id": str(record.id),
+        **backlinks.reclaimable(rows, origin=origin, status_of=status_of),
     }

@@ -783,6 +783,94 @@ class Activity(Base):
     )
 
 
+class BacklinkImport(Base):
+    """One upload of a site's off-page link data, and where it came from.
+
+    Milestone 21. Nothing in this product discovers who links to a customer:
+    it cannot crawl the web, and nothing in this architecture should start.
+    Search Console knows, but its API does not expose the Links report - that
+    report is the web interface only, with a CSV export - so the data arrives
+    the one authorised way it can, by the customer exporting it and uploading
+    the file.
+
+    `source` is stored rather than assumed because a paid backlink index
+    (DataForSEO, Ahrefs, Majestic) may be added later and the two sources do
+    not measure the same thing. A profile assembled from a mix, with no column
+    saying which row came from where, would be a number nobody can check.
+
+    `exported_at` is what the customer tells us the export covers, kept apart
+    from `imported_at`, which is when we received it. A three-month-old export
+    read as today's profile is the kind of quiet staleness this codebase
+    labels everywhere else.
+    """
+
+    __tablename__ = "backlink_imports"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    site_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sites.id", ondelete="CASCADE"), nullable=False
+    )
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    imported_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    exported_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    # What arrived, by kind, so a later reader can see that an upload of only
+    # one of the three reports was only that.
+    row_counts: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
+    note: Mapped[Optional[str]] = mapped_column(Text)
+
+
+class BacklinkRow(Base):
+    """One line of an export, in the shape the export actually has.
+
+    Search Console does not hand over a list of links. It hands over three
+    aggregate reports - top linking sites, top linked pages, top linking text -
+    each a key and a count. Modelling this as `(source_url -> target_url)`
+    pairs would mean inventing rows the data does not contain, which is the
+    same sin as a count taken from a truncated page (milestone 20).
+
+    So `kind` says which report the row came from and `key` is that report's
+    subject: a linking domain, one of our own URLs, or an anchor phrase.
+    `links` is the count that report gives. `sites` is only ever set for a
+    linked page, because only that report says how many distinct domains point
+    at it; it is null elsewhere rather than zero, since zero would be a claim.
+    """
+
+    __tablename__ = "backlink_rows"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    site_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sites.id", ondelete="CASCADE"), nullable=False
+    )
+    import_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("backlink_imports.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    key: Mapped[str] = mapped_column(Text, nullable=False)
+    links: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sites: Mapped[Optional[int]] = mapped_column(Integer)
+
+    __table_args__ = (
+        Index("ix_backlink_rows_site_kind", "site_id", "kind"),
+        Index("ix_backlink_rows_import", "import_id"),
+    )
+
+
 TENANT_TABLES = (
     "orgs",
     "users",
@@ -800,6 +888,8 @@ TENANT_TABLES = (
     "auth_sessions",
     "api_keys",
     "activity",
+    "backlink_imports",
+    "backlink_rows",
 )
 
 # How each table's rows are tied to an org, for the RLS policies and for the
@@ -807,6 +897,8 @@ TENANT_TABLES = (
 TENANT_KEY = {
     "orgs": "id",
     "users": "org_id",
+    "backlink_imports": "org_id",
+    "backlink_rows": "org_id",
     "sites": "org_id",
     "runs": "org_id",
     "findings": "org_id",

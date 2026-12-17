@@ -68,6 +68,7 @@ ACTIONS = {
     # Leaving
     "org.exported": "took a copy of everything",
     "org.closed": "closed the account",
+    "backlinks.imported": "uploaded a backlink export",
     # Findings and proposals
     "finding.ignored": "dismissed a finding",
     "finding.unignored": "put a dismissed finding back",

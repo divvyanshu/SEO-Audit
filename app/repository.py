@@ -21,8 +21,11 @@ from sqlalchemy.orm import Session
 
 from app import crypto, metering, oauth, proposals, verification
 from app.findings import AuditResult
+from app.db import current_org
 from app.models import (
     ApiKey,
+    BacklinkImport,
+    BacklinkRow,
     Finding,
     Org,
     FindingState,
@@ -1826,6 +1829,93 @@ def count_findings_for_site(
         query = query.where(FindingState.severity == severity)
     rows = session.execute(query.group_by(FindingState.status)).all()
     return {row[0]: row[1] for row in rows}
+
+
+# ---------------------------------------------------------------------------
+# Off-page: what the customer uploaded about who links to them.
+
+
+def record_backlink_import(
+    session: Session,
+    *,
+    site_id: uuid.UUID,
+    source: str,
+    rows,
+    exported_at=None,
+    note: str | None = None,
+) -> BacklinkImport:
+    """Store one upload, rows and all.
+
+    Kept as a new import rather than merged into the last one. Two exports
+    taken a month apart are two observations, and overwriting the older with
+    the newer would destroy the only thing that makes this data useful over
+    time: whether a profile is growing, shrinking or standing still.
+    """
+    org_id = current_org(session)
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row.kind] = counts.get(row.kind, 0) + 1
+    record = BacklinkImport(
+        org_id=org_id,
+        site_id=site_id,
+        source=source,
+        exported_at=exported_at,
+        row_counts=counts,
+        note=note,
+    )
+    session.add(record)
+    session.flush()
+    for row in rows:
+        session.add(
+            BacklinkRow(
+                org_id=org_id,
+                site_id=site_id,
+                import_id=record.id,
+                kind=row.kind,
+                key=row.key,
+                links=row.links,
+                sites=row.sites,
+            )
+        )
+    return record
+
+
+def latest_backlink_import(
+    session: Session, site_id: uuid.UUID
+) -> BacklinkImport | None:
+    return session.scalars(
+        select(BacklinkImport)
+        .where(BacklinkImport.site_id == site_id)
+        .order_by(BacklinkImport.imported_at.desc(), BacklinkImport.id.desc())
+        .limit(1)
+    ).first()
+
+
+def backlink_rows(
+    session: Session,
+    *,
+    import_id: uuid.UUID,
+    kind: str | None = None,
+    limit: int | None = None,
+) -> list[BacklinkRow]:
+    query = select(BacklinkRow).where(BacklinkRow.import_id == import_id)
+    if kind is not None:
+        query = query.where(BacklinkRow.kind == kind)
+    query = query.order_by(BacklinkRow.links.desc(), BacklinkRow.key)
+    if limit is not None:
+        query = query.limit(limit)
+    return list(session.scalars(query).all())
+
+
+def count_backlink_rows(
+    session: Session, *, import_id: uuid.UUID, kind: str | None = None
+) -> int:
+    query = select(sa_func.count()).select_from(BacklinkRow).where(
+        BacklinkRow.import_id == import_id
+    )
+    if kind is not None:
+        query = query.where(BacklinkRow.kind == kind)
+    return int(session.scalar(query) or 0)
 
 
 # ---------------------------------------------------------------------------

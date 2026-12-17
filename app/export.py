@@ -30,6 +30,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import (
+    BacklinkImport,
+    BacklinkRow,
     Activity,
     ApiKey,
     Finding,
@@ -154,6 +156,21 @@ TABLES: dict[str, tuple[Any, tuple[str, ...]]] = {
             "id", "created_at", "actor_kind", "actor_user_id", "actor_label",
             "action", "subject", "detail", "site_id", "site_origin",
         ),
+    ),
+    # Off-page data (milestone 21). Exported rather than withheld, and the
+    # reasoning is the whole point of an export: the customer uploaded this
+    # themselves, out of their own Search Console. Keeping back a copy of
+    # somebody's own file when they leave would be indefensible.
+    "backlink_imports": (
+        BacklinkImport,
+        (
+            "id", "site_id", "source", "imported_at", "exported_at",
+            "row_counts", "note",
+        ),
+    ),
+    "backlink_rows": (
+        BacklinkRow,
+        ("id", "site_id", "import_id", "kind", "key", "links", "sites"),
     ),
 }
 
