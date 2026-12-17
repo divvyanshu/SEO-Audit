@@ -15,13 +15,16 @@ habit:
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import uuid
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import auth, provisioning, repository
+from sqlalchemy import select
+
+from app import auth, email as email_module, provisioning, repository
 from app.db import admin_session, tenant_session
 from app.main import app
 from app.models import ApiKey, AuthSession, LoginToken, User
@@ -544,21 +547,53 @@ class TestTheDoorIsShut:
         assert payload["session_ttl_days"] == 14
 
 
+@pytest.fixture
+def mail_configured(monkeypatch):
+    """Run the sign-in route the way a real deployment runs it.
+
+    Until milestone 19's audit the two route tests below ran with no mail
+    provider at all, which is the one configuration in which nobody can sign
+    in - so they were asserting the behaviour of a broken deployment without
+    anybody noticing. This gives them a provider and a stub for the one
+    function that would otherwise reach the network, and hands back the list
+    of messages sent, so "a code is on its way" is a claim a test can check
+    rather than one it takes on trust.
+    """
+    sent: list[dict] = []
+
+    def fake_send(**kwargs):
+        sent.append(kwargs)
+        return "msg_route"
+
+    monkeypatch.setenv(email_module.API_KEY_ENV, "re_test_key")
+    monkeypatch.setenv(email_module.FROM_ENV, "no-reply@test.example.in")
+    monkeypatch.setattr(email_module, "send", fake_send)
+    return sent
+
+
 class TestTheLoginRoutes:
-    def test_a_known_and_an_unknown_address_get_identical_answers(self, client, tenant):
+    def test_a_known_and_an_unknown_address_get_identical_answers(
+        self, client, tenant, mail_configured
+    ):
         known = client.post("/auth/request-link", json={"email": "owner@one.example.in"})
         unknown = client.post("/auth/request-link", json={"email": "nobody@x.example.in"})
         assert known.status_code == unknown.status_code == 202
         assert known.json() == unknown.json()
         assert "account" in known.json()["message"]
+        # The answers match, but only one of them sent anything. That is the
+        # whole trick: the difference is in the mailbox, not in the response.
+        assert len(mail_configured) == 1
+        assert mail_configured[0]["to"] == ["owner@one.example.in"]
 
-    def test_a_burst_is_refused_with_429(self, client, tenant):
+    def test_a_burst_is_refused_with_429(self, client, tenant, mail_configured):
         for _ in range(auth.LOGIN_BURST):
             client.post("/auth/request-link", json={"email": "owner@one.example.in"})
         response = client.post(
             "/auth/request-link", json={"email": "owner@one.example.in"}
         )
         assert response.status_code == 429
+
+
 
     def test_exchanging_a_code_returns_a_working_token(self, client, tenant):
         # No pinned `now`: the route below reads the real clock.
@@ -589,6 +624,78 @@ class TestTheLoginRoutes:
         headers = _auth(signed_in["token"])
         assert client.post("/auth/logout", headers=headers).json()["status"] == "signed_out"
         assert client.get("/auth/whoami", headers=headers).status_code == 401
+
+
+class TestSignInWithNoMailProvider:
+    """Milestone 19's audit: what a deployment that lost its mail key says.
+
+    Found by booting the service for real rather than by a test. The route
+    used to answer 202 "a sign-in code is on its way" to a genuine account
+    holder when no provider was configured. `auth.request_login` was honest -
+    it issued the token, logged a warning and left the code unreachable - but
+    the route's reply was exactly the pretence that comment refused. The
+    deployment looked healthy, nobody could sign in, and the only trace was a
+    warning per attempt.
+    """
+
+    def test_it_says_so_instead_of_promising_a_code(self, client, tenant):
+        response = client.post(
+            "/auth/request-link", json={"email": "owner@one.example.in"}
+        )
+        assert response.status_code == 503
+        detail = response.json()["detail"]
+        assert detail["kind"] == "email_not_configured"
+        # Said plainly, because a customer who reads this has done nothing
+        # wrong and retrying will not help them.
+        assert "fault on our side" in detail["message"]
+        assert "on its way" not in detail["message"]
+
+    def test_it_still_tells_a_prober_nothing(self, client, tenant):
+        """The refusal is about this deployment, not about the address.
+
+        It is checked before the lookup, so a known and an unknown address get
+        the identical answer here too - otherwise closing one hole would have
+        opened an account enumerator.
+        """
+        known = client.post("/auth/request-link", json={"email": "owner@one.example.in"})
+        unknown = client.post("/auth/request-link", json={"email": "nobody@x.example.in"})
+        assert known.status_code == unknown.status_code == 503
+        assert known.json() == unknown.json()
+
+    def test_it_mints_no_token_nobody_can_reach(self, client, tenant):
+        """An unreachable token is not harmless: it counted towards the burst
+        limit, so enough refused attempts would lock the address out as well."""
+        for _ in range(auth.LOGIN_BURST + 2):
+            client.post("/auth/request-link", json={"email": "owner@one.example.in"})
+        with admin_session() as session:
+            live = session.scalars(select(LoginToken)).all()
+        assert live == []
+
+    def test_the_operator_is_told_at_boot(self, caplog):
+        """Once at startup, not only once per customer who cannot get in.
+
+        The attempts are made by people who are locked out; this line is read
+        by the person who can fix it.
+        """
+        with caplog.at_level(logging.ERROR, logger="seo-agent"):
+            with TestClient(app):
+                pass
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "no mail provider is configured" in said
+        assert email_module.API_KEY_ENV in said
+
+    def test_the_library_underneath_is_unchanged(self, tenant):
+        """`auth.request_login` still issues a code without a provider.
+
+        Deliberately not touched. It is how the audit CLI, provisioning and
+        this suite obtain codes, and its own behaviour was never the dishonest
+        part - it warns and leaves the code unreachable. Only the route
+        claimed delivery, so only the route was changed.
+        """
+        request = auth.request_login("owner@one.example.in")
+        assert request.issued is True
+        assert request.code.startswith("lgn_")
+        assert request.message_id is None
 
 
 class TestTheKeyRoutes:

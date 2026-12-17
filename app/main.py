@@ -77,6 +77,29 @@ app = FastAPI(
     description="Single-page SEO audit. Whole-site runs require a verified site.",
 )
 
+@app.on_event("startup")
+def warn_about_missing_mail() -> None:
+    """Say at boot what `/health` has always reported, so somebody sees it.
+
+    Without a mail provider nobody can sign in at all: every sign-in request
+    is refused by `request_login_link`. That was worth saying once here rather
+    than only once per rejected attempt, because the attempts are made by
+    customers who cannot get in, while this line is read by the operator who
+    can fix it.
+
+    A warning and not a refusal to boot: the audit CLI, provisioning and the
+    whole test suite run happily without mail, and a service that would not
+    start without a Resend key would be a worse trade than one that says so.
+    """
+    if not email_module.is_configured():
+        logger.error(
+            "no mail provider is configured (%s and %s): sign-in is disabled "
+            "until one is set, and every sign-in request will be refused",
+            email_module.API_KEY_ENV,
+            email_module.FROM_ENV,
+        )
+
+
 # Read per request rather than at import, so a test (or an operator) can change
 # it without reloading the module, and so the value in effect is the current
 # one rather than whatever was set when the process booted.
@@ -357,6 +380,40 @@ def request_login_link(body: LoginRequestBody) -> dict[str, Any]:
     known and an unknown address would be an account enumerator, so this one
     does not know how to say "no such user".
     """
+    if not email_module.is_configured():
+        # Checked before the address is looked up, which is what makes this
+        # safe to say out loud: the answer depends only on this deployment's
+        # own configuration, so it is identical for every address and tells a
+        # prober nothing about who has an account.
+        #
+        # Until milestone 19's audit this route answered "a sign-in code is on
+        # its way" here. `auth.request_login` is honest about it - it issues
+        # the token, logs a warning and leaves the code unreachable, which is
+        # better than pretending - but the claim this route then made was
+        # exactly that pretence. A deployment that had lost its mail
+        # credentials looked healthy, nobody could sign in, and the only trace
+        # was one warning per attempt. 503 is the truth: the fault is ours,
+        # the address is fine, and trying again will not help until an
+        # operator fixes it.
+        #
+        # Returning before the lookup also means no token is minted that
+        # nobody can reach - and those tokens counted towards the sign-in
+        # burst limit, so enough of them would lock the address out too.
+        logger.error(
+            "refused a sign-in request: this deployment has no mail provider "
+            "configured, so no code can be delivered"
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "kind": "email_not_configured",
+                "message": (
+                    "This service cannot send email at the moment, so no "
+                    "sign-in code can be delivered. This is a fault on our "
+                    "side, not a problem with your address."
+                ),
+            },
+        )
     try:
         auth.request_login(body.email)
     except auth.RateLimited as exc:

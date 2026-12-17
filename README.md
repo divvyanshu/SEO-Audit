@@ -35,6 +35,7 @@ finally be exposed to the people it is for.
 | 17. The activity trail | **done** (16 recorded acts; the actor outlives the actor) |
 | 18. Leaving | **done** (export everything, close the account; purge is an operator act) |
 | 19. The catalogue | **done** (58 checks published; the framing rule is now a test) |
+| 19a. Audit fix | **done** (sign-in refuses honestly with no mail provider) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -434,6 +435,38 @@ rather than "no description available" — a gap is worth seeing, not papering
 over. `engine-ext-check-failed` is catalogued too, because `engine_ext` turns a
 crashing check into a finding rather than losing the page, and the customer
 seeing that id should be told it is our bug and not their page.
+
+## Signing in needs a mail provider, and says so
+
+Found by booting the service against a real database rather than by a test —
+which is the point worth recording.
+
+`POST /auth/request-link` used to answer `202 "a sign-in code is on its way"`
+to a real account holder even when no mail provider was configured.
+`auth.request_login` was honest about it: it issues the token, logs a warning
+and leaves the code unreachable, "which is better than pretending it was
+delivered". The route then made exactly that pretence. A deployment that had
+lost its Resend key looked healthy, no customer could ever sign in, and the
+only trace was one warning per rejected attempt.
+
+It now returns **503 `email_not_configured`**, and says plainly that the fault
+is ours and not the caller's address.
+
+Two things about where that check sits. It runs **before the address is looked
+up**, so the answer depends only on this deployment's configuration and is
+identical for every address — closing this hole must not open an account
+enumerator, and a test asserts that a known and an unknown address still get
+the same reply. And returning early mints no token: an unreachable token is
+not harmless, because it counted towards the sign-in burst limit, so enough
+refused attempts would have locked the address out as well.
+
+The library underneath is deliberately unchanged. `auth.request_login` is how
+the provisioning CLI, the audit tooling and the whole test suite obtain codes,
+and its behaviour was never the dishonest part — only the route's claim was.
+
+`startup` now logs the missing provider once at boot, where an operator reads
+it, rather than only once per locked-out customer. A warning and not a refusal
+to boot: provisioning and the test suite run happily without mail.
 
 ## Leaving
 
