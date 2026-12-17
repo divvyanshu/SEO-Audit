@@ -43,6 +43,8 @@ from urllib.parse import urlsplit
 
 __all__ = [
     "KINDS",
+    "MIXABLE_SOURCES",
+    "UPLOAD_SOURCES",
     "SOURCES",
     "MONEY_ANCHOR_HINTS",
     "BacklinkParseError",
@@ -51,6 +53,7 @@ __all__ = [
     "detect_kind",
     "own_pages",
     "parse_export",
+    "gap_report",
     "profile",
     "reclaimable",
     "risks",
@@ -71,7 +74,26 @@ SOURCES: dict[str, str] = {
         "The customer's own Search Console Links report, exported from the "
         "web interface and uploaded. Authorised, and as current as the export."
     ),
+    "dataforseo_gap": (
+        "A paid lookup against DataForSEO's backlink index, used only to find "
+        "domains linking to competitors. A different crawl from Search "
+        "Console's, with a different definition of a link, so its numbers are "
+        "never added to a GSC export's."
+    ),
 }
+
+# Sources a customer can upload a file for. Declared apart from `SOURCES`
+# because the two are not the same set and conflating them is a live bug: a
+# paid index is a source of rows, but nobody uploads a DataForSEO file, and a
+# route that accepted one would hand index data to a parser written for a
+# Search Console export and store whatever came out.
+UPLOAD_SOURCES = frozenset({"gsc_export"})
+
+# Which sources may be mixed in one figure. Nothing may, and that is the point
+# of declaring it: the two indexes disagree about what a link is, so a
+# "referring domains" number assembled from both would be a number with no
+# definition behind it. A profile is built from one source at a time.
+MIXABLE_SOURCES: frozenset[frozenset[str]] = frozenset()
 
 # Header aliases, because the export is localised and the column names have
 # changed before. Lower-cased, punctuation-stripped, matched as a set so column
@@ -315,6 +337,52 @@ def reclaimable(
         "truncated": len(pages) > limit,
         "reclaimable": sorted(
             checked, key=lambda row: -row["links_at_risk"]
+        ),
+    }
+
+
+def gap_report(found, *, ours: str, competitors: list[str]) -> dict[str, Any]:
+    """What a paid gap lookup found, said carefully.
+
+    `found` is a `dataforseo.GapResult`; it is passed in rather than fetched so
+    this module stays free of the network and of credentials, and so the cost
+    of a call is always the caller's decision.
+
+    Every figure here is the index's, and the response says so. The rows are
+    prospects, not verdicts: a domain that links to three competitors and not
+    to this site may be a trade publication worth pitching, or a directory
+    nobody should pay for, or a site that linked to a competitor once in 2019.
+    This product cannot tell those apart and does not pretend to.
+    """
+    rows = [
+        {
+            "domain": row.domain,
+            "links_to": list(row.links_to),
+            "links_to_count": len(row.links_to),
+            "rank": row.rank,
+            "backlinks": row.backlinks,
+        }
+        for row in found.rows
+    ]
+    # Ordered by how many of the competitors a domain links to. A domain that
+    # links to all of them is likelier to cover the sector than one that links
+    # to a single competitor for a reason of its own.
+    rows.sort(key=lambda r: (-r["links_to_count"], -(r["rank"] or 0), r["domain"]))
+    return {
+        "source": "dataforseo_gap",
+        "source_means": SOURCES["dataforseo_gap"],
+        "measured_by": "DataForSEO's index, not by us and not by Search Console",
+        "ours": ours,
+        "competitors": list(competitors),
+        "returned": found.returned,
+        "total": found.total,
+        "truncated": found.truncated,
+        "prospects": rows,
+        "what_this_is_not": (
+            "A list of domains to buy links from. These are domains that "
+            "already link to competitors; whether any of them is worth "
+            "approaching, and how, is a judgement about the publication and "
+            "the pitch, not about this number."
         ),
     }
 

@@ -93,6 +93,7 @@ METERED_KINDS = (
     "site_run",
     "email_sent",
     "gsc_query",
+    "backlink_gap_query",
 )
 
 # The kinds that count against a plan's page allowance. Discovery is in here,
@@ -111,7 +112,24 @@ BILLABLE_PAGE_KINDS = ("page_audited", "page_discovered")
 # charging an allowance for it would be charging for nothing. It is still
 # counted, because a run that is mostly failures is a signal about the site,
 # and a cost nobody counts is a cost nobody notices.
-INFORMATIONAL_KINDS = ("page_failed", "site_run", "email_sent", "gsc_query")
+INFORMATIONAL_KINDS = (
+    "page_failed",
+    "site_run",
+    "email_sent",
+    "gsc_query",
+    # A paid lookup against a third-party backlink index (milestone 22). The
+    # quantity is rows returned, which is an observed count like every other
+    # quantity here.
+    #
+    # Its `cost_micros` stays zero, and that is deliberate rather than an
+    # omission. `cost_micros` is what this service charges, priced at statement
+    # time from the rate card; what DataForSEO charged *us* is a supplier cost,
+    # and writing a supplier's figure into a customer-facing charge field would
+    # misstate every statement it appeared on. The money actually spent is
+    # recorded in the activity trail instead, where "what was spent on this
+    # org's behalf, and who asked for it" is the question being answered.
+    "backlink_gap_query",
+)
 
 HUMAN_KINDS = {
     "page_audited": "Pages audited",
@@ -120,6 +138,7 @@ HUMAN_KINDS = {
     "site_run": "Site runs",
     "email_sent": "Emails sent",
     "gsc_query": "Search Console queries",
+    "backlink_gap_query": "Competitor backlink lookups",
 }
 
 

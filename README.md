@@ -38,6 +38,7 @@ finally be exposed to the people it is for.
 | 19a. Audit fix | **done** (sign-in refuses honestly with no mail provider) |
 | 20. Partial answers | **done** (counts come from SQL; every list says if there is more) |
 | 21. Off-page | **done** (links imported from the customer's GSC export; reclamation; flags) |
+| 22. Competitor gap | **done** (one paid DataForSEO lookup, owner-only, metered) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -493,6 +494,62 @@ rather than assumed because an index measures a different thing from Search
 Console, and a profile mixing the two with no column saying which is which is
 a number nobody can check.
 
+## The one thing this product pays for
+
+Milestone 21 could describe a link profile the customer already had. It could
+not answer the question anybody actually asks — *who links to my competitors
+and not to me?* — because that needs an index of the whole web, and this
+service has none by design.
+
+So it buys that one answer. `app/dataforseo.py` is the fourth documented
+exception to the rule that every fetch goes through `engine/url_safety.py`,
+alongside `app/oauth.py`, `app/gsc.py` and `app/email.py`, and it keeps their
+shape exactly: one frozen endpoint constant, an allowlist asserted by exact URL
+**and** by host, and one function in the file that can reach the network (a
+test counts `requests.post(` and asserts it appears once).
+
+The gap is one paid call, not two result sets intersected locally:
+`domain_intersection` with the competitors as `targets` and the customer's own
+origin in `exclude_targets`. The request body shape was read from [the
+published docs](https://docs.dataforseo.com/v3/backlinks/domain_intersection/live/),
+not guessed — `targets` is an *object* keyed `"1"`–`"20"`, and the referring
+domain lives at `items[].domain_intersection["1"].target` rather than at the
+top of the item. Both are things a reasonable guess gets wrong.
+
+**Money changes three things**, because every other network call here is free:
+
+- **Only a person can authorise it.** `require_role("owner")` excludes an API
+  key by construction — a key names an org and no human. Automating a paid
+  lookup is a thing to ask for with your eyes open, not to inherit from a key
+  issued for reporting.
+- **The charge recorded is the supplier's own figure**, read from the response
+  *before* the status check, so a refusal that was still billed is recorded as
+  billed. A metered quantity is an observed count everywhere else in this
+  codebase, and a price list is not an observation.
+- **Nothing buys without being asked.** The worker never calls it; a test
+  greps `worker` and `runner` for the module name.
+
+The supplier's cost deliberately does **not** go into the usage event's
+`cost_micros`. That field is what *this service charges*, priced from the rate
+card at statement time; writing a supplier's figure there would misstate every
+statement it appeared on. The spend is recorded in the activity trail, where
+"what was spent, and who asked for it" is the question. `backlink_gap_query` is
+an informational metered kind, not a billable one.
+
+**The two sources are kept apart.** A third-party crawl has a different
+definition of a link and a different index from Search Console, so
+`MIXABLE_SOURCES` is empty and every row says which source it came from. A
+referring-domain count assembled from both would be a number with no definition
+behind it. `UPLOAD_SOURCES` is declared separately from `SOURCES` for a related
+reason: a paid index is a source of rows, but nobody uploads a file for one,
+and a route that accepted `dataforseo_gap` as an upload would parse index data
+with a reader written for a GSC export.
+
+Results are prospects, never a buying list. A domain linking to three
+competitors may be a trade publication worth pitching, a directory nobody
+should pay for, or a site that linked to a rival once in 2019 — and this
+product cannot tell those apart.
+
 ## An answer says when it is partial
 
 Three list routes carried a `limit` and the rest carried none, but the real
@@ -881,6 +938,22 @@ EMAIL_REPLY_TO=help@yourdomain        # optional
 No key is a normal state, not a failure: `EmailNotConfigured` is a distinct
 outcome, the notification is recorded as `suppressed`, and the scheduled run
 still succeeds. `/health` reports whether email is configured.
+
+The paid backlink index (milestone 22) is configured the same way, and is
+likewise optional — without it the gap route answers `503 index_not_configured`
+and says the fault is ours, while every other backlink feature keeps working,
+since those read the customer's own Search Console export and cost nothing:
+
+```
+DATAFORSEO_LOGIN=you@yourdomain
+DATAFORSEO_PASSWORD=...
+```
+
+This is the product's own supplier account, platform-wide rather than
+per-tenant. Deliberately: a per-tenant key would mean storing a replayable
+third-party credential for every customer, and while `app/crypto.py` exists for
+exactly that if somebody brings their own, a sealed secret nobody needs is a
+liability rather than a feature.
 
 ## The Google connection
 

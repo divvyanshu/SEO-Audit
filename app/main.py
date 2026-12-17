@@ -60,7 +60,8 @@ from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import activity, auth, backlinks, catalogue, export, metering, oauth
+from app import activity, auth, backlinks, catalogue, dataforseo, export, metering
+from app import oauth
 from app import proposals
 from app import repository, runner
 from app import provisioning, scheduler, verification
@@ -1872,6 +1873,7 @@ RECORDED_WRITES = {
     "POST /sites/{site_id}/findings/{fingerprint}/unignore": "finding.unignored",
     "POST /org/close": "org.closed",
     "POST /sites/{site_id}/backlinks/imports": "backlinks.imported",
+    "POST /sites/{site_id}/backlinks/gap": "backlinks.gap_queried",
     "POST /proposals/{proposal_id}/approve": "proposal.approved",
     "POST /proposals/{proposal_id}/reject": "proposal.rejected",
 }
@@ -2144,13 +2146,16 @@ def import_backlinks(
     Two exports a month apart are two observations, and whether a profile is
     growing or shrinking is the only thing that makes this data worth having.
     """
-    if body.source not in backlinks.SOURCES:
+    if body.source not in backlinks.UPLOAD_SOURCES:
+        # Not `SOURCES`: a paid index is a source of rows but nobody uploads a
+        # file for it, and accepting one here would parse index data with a
+        # reader written for a Search Console export.
         raise HTTPException(
             status_code=422,
             detail={
                 "kind": "unknown_source",
-                "message": f"unknown source: {body.source}",
-                "known": sorted(backlinks.SOURCES),
+                "message": f"not a source you can upload a file for: {body.source}",
+                "known": sorted(backlinks.UPLOAD_SOURCES),
             },
         )
     try:
@@ -2354,3 +2359,120 @@ def reclaim_backlinks(
         "import_id": str(record.id),
         **backlinks.reclaimable(rows, origin=origin, status_of=status_of),
     }
+
+
+
+class GapRequest(BaseModel):
+    competitors: list[str] = Field(..., min_length=1, max_length=dataforseo.MAX_TARGETS)
+    limit: int = Field(default=100, ge=1, le=dataforseo.MAX_ROWS)
+
+
+@app.post("/sites/{site_id}/backlinks/gap")
+def backlink_gap(
+    site_id: uuid.UUID,
+    body: GapRequest,
+    caller: auth.Caller = Depends(current_caller),
+) -> dict[str, Any]:
+    """Domains that link to the competitors named, and not to this site.
+
+    The only route in this service that spends money, which decides three
+    things about it:
+
+    Owner only. `require_role` excludes an API key by construction, because a
+    key names an org and no person, and authorising spend is something a
+    person does. Automating a paid lookup is a feature somebody can ask for
+    with their eyes open; it is not one to get by default from a key issued
+    for reporting.
+
+    Verified sites only. Not because anything is fetched from the customer's
+    site here - nothing is - but because spending on behalf of an org that has
+    not proved it owns the domain it is asking about is not a thing to do.
+
+    The competitors are named by the caller in the request. They are never
+    read from a page, an import or a previous answer: a list of domains that
+    this service pays to look up is not something another system gets to fill
+    in.
+    """
+    try:
+        caller.require_role("owner")
+    except auth.NotPermitted as exc:
+        raise _forbidden(exc)
+    if not dataforseo.is_configured():
+        # Said before anything else, and without naming the credential: this
+        # deployment simply has no index account, which is our configuration
+        # and not the caller's mistake.
+        logger.error(
+            "refused a backlink gap lookup: no index configured (%s, %s)",
+            dataforseo.LOGIN_ENV,
+            dataforseo.PASSWORD_ENV,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "kind": "index_not_configured",
+                "message": (
+                    "This deployment has no backlink index account, so a "
+                    "competitor gap lookup cannot be made. This is a fault on "
+                    "our side, not a problem with your request."
+                ),
+            },
+        )
+
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        if site.verified_at is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "not_verified",
+                    "message": (
+                        f"{site.origin} has never been verified; nothing is "
+                        "bought for an unverified site"
+                    ),
+                },
+            )
+        origin = site.origin
+
+    try:
+        found = dataforseo.link_gap(
+            ours=origin, competitors=list(body.competitors), limit=body.limit
+        )
+    except dataforseo.DataForSEOError as exc:
+        # 502, because the failure is upstream of us and the caller's request
+        # was well formed. The money question is handled below: a refusal that
+        # was still billed is recorded by the adapter's own logging.
+        raise HTTPException(
+            status_code=502,
+            detail={"kind": "index_refused", "message": str(exc)},
+        )
+
+    report = backlinks.gap_report(
+        found, ours=origin, competitors=list(body.competitors)
+    )
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        repository.record_usage(
+            session,
+            kind="backlink_gap_query",
+            # An observed count, like every other metered quantity here.
+            quantity=found.returned,
+            site_id=site_id,
+        )
+        activity.record(
+            session,
+            caller=caller,
+            action="backlinks.gap_queried",
+            subject=", ".join(report["competitors"])[:200],
+            # The spend goes here rather than in the usage event's cost field:
+            # this is what the supplier charged us, not what we charge the
+            # customer, and the trail is where "what was spent, and who asked"
+            # belongs.
+            detail={
+                "competitors": report["competitors"],
+                "rows": found.returned,
+                "supplier_cost_usd": found.cost_usd,
+            },
+            site_id=site_id,
+            site=site,
+        )
+    return {**report, "supplier_cost_usd": found.cost_usd}
