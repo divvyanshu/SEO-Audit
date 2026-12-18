@@ -39,6 +39,7 @@ finally be exposed to the people it is for.
 | 20. Partial answers | **done** (counts come from SQL; every list says if there is more) |
 | 21. Off-page | **done** (links imported from the customer's GSC export; reclamation; flags) |
 | 22. Competitor gap | **done** (one paid DataForSEO lookup, owner-only, metered) |
+| 23. Spend cap | **done** (hard per-plan ceiling on paid lookups, checked before the call) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -544,6 +545,38 @@ behind it. `UPLOAD_SOURCES` is declared separately from `SOURCES` for a related
 reason: a paid index is a source of rows, but nobody uploads a file for one,
 and a route that accepted `dataforseo_gap` as an upload would parse index data
 with a reader written for a GSC export.
+
+### The ceiling on spend
+
+An owner could otherwise call the paid route as often as they liked. The cap is
+a per-plan monthly allowance — `trial` 0, `starter` 10, `growth` 50, `scale`
+200 — checked in the same session that just proved site ownership, **before**
+the call goes out. A cap checked afterwards is a record of overspend, not a
+limit on it.
+
+**It counts lookups, not dollars, and that is not a shortcut.** A dollar cap
+cannot be enforced: the supplier reports what a call cost in its reply, so the
+figure only exists once the money is gone. A count can be checked first, and it
+bounds spend anyway, because the row limit is capped at `MAX_ROWS` — so one
+lookup has a known maximum cost. Capping calls is a spend cap with the
+arithmetic done in the one direction that can still refuse.
+
+The counter counts **rows of `usage_events`**, not the sum of their quantities,
+and that distinction is the whole correctness of it: a `backlink_gap_query`
+event's quantity is referring domains returned, so summing quantity would read
+one 400-row lookup as 400 lookups and refuse the next one with the allowance
+barely touched. A mutation test swaps `count()` for `sum(quantity)` and the
+suite catches it.
+
+`trial` allows none at all, because a free signup that can spend the product's
+supplier balance is one somebody will automate.
+
+Unlike pages, there is no overage field and no way to run over. The other
+allowances meter work this service does on its own machines, where an overage
+is a business decision; this one meters money leaving for a supplier, and an
+allowance that silently becomes a bill is the wrong default for spend somebody
+else triggers. Every answer carries the remaining allowance, so the ceiling is
+visible before it is met rather than only when it is.
 
 Results are prospects, never a buying list. A domain linking to three
 competitors may be a trade publication worth pitching, a directory nobody

@@ -1659,6 +1659,42 @@ def pages_used_in_period(session: Session, *, now: datetime | None = None) -> in
     return metering.pages_used(usage_in_period(session, now=now))
 
 
+def gap_lookups_used_in_period(
+    session: Session, *, now: datetime | None = None
+) -> int:
+    """Paid competitor lookups this org has made in the current period.
+
+    Counts **rows of the table**, not the sum of their quantities, and that
+    distinction is the whole correctness of the cap. A `backlink_gap_query`
+    event's quantity is the number of referring domains the index returned, so
+    summing quantity would read one 400-row lookup as 400 lookups and refuse
+    the next one on a plan with hundreds left.
+    """
+    start, end = metering.period_bounds(now or _now())
+    return int(
+        session.scalar(
+            select(sa_func.count())
+            .select_from(UsageEvent)
+            .where(
+                UsageEvent.kind == "backlink_gap_query",
+                UsageEvent.occurred_at >= start,
+                UsageEvent.occurred_at < end,
+            )
+        )
+        or 0
+    )
+
+
+def cap_for_gap_lookup(
+    session: Session, *, now: datetime | None = None
+) -> metering.CapDecision:
+    """Whether one more paid lookup is allowed. Read before the money moves."""
+    return metering.decide_gap_lookups(
+        gap_lookups_used_in_period(session, now=now),
+        plan=plan_for_org(session, current_org(session)),
+    )
+
+
 def sites_of_org(session: Session) -> list[Site]:
     """Every site in the scoped org. No org filter here on purpose.
 

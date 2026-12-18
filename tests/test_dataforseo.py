@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import (
+    metering,
     auth,
     backlinks,
     dataforseo,
@@ -30,7 +31,7 @@ from app import (
 )
 from app.db import tenant_session
 from app.main import app
-from app.models import Site, UsageEvent
+from app.models import Org, Site, UsageEvent
 
 NOW = dt.datetime(2026, 12, 17, 9, 0, tzinfo=dt.timezone.utc)
 
@@ -432,3 +433,139 @@ class TestNothingBuysWithoutBeingAsked:
 
         assert "backlink_gap_query" in metering.INFORMATIONAL_KINDS
         assert "backlink_gap_query" not in metering.BILLABLE_PAGE_KINDS
+
+
+class TestTheSpendCap:
+    """A ceiling on money leaving for a supplier (milestone 23).
+
+    The cap counts lookups rather than dollars because a dollar cap cannot be
+    enforced: the supplier reports what a call cost in its reply, so the figure
+    only exists once the money is gone. A count can be checked first, and it
+    bounds spend anyway - the row limit is capped, so one lookup has a known
+    maximum cost.
+    """
+
+    def _allow(self, monkeypatch, rows=1):
+        monkeypatch.setattr(dataforseo, "is_configured", lambda env=None: True)
+        monkeypatch.setattr(
+            dataforseo,
+            "link_gap",
+            lambda **k: dataforseo.GapResult(
+                rows=tuple(
+                    dataforseo.GapRow(f"d{n}.example.in", ("rival.example.in",), 500, 9)
+                    for n in range(rows)
+                ),
+                total=rows,
+                returned=rows,
+                cost_usd=0.0231,
+                truncated=False,
+            ),
+        )
+
+    def _ask(self, client, org, competitors=("rival.example.in",)):
+        return client.post(
+            f"/sites/{org['site_id']}/backlinks/gap",
+            json={"competitors": list(competitors)},
+            headers=_auth(org["token"]),
+        )
+
+    def test_a_trial_plan_cannot_spend_at_all(self, client, verified, monkeypatch):
+        """The obvious abuse: a free signup burning the supplier balance."""
+        self._allow(monkeypatch)
+        bought: list = []
+        monkeypatch.setattr(
+            dataforseo, "link_gap", lambda **k: bought.append(k) or pytest.fail("bought")
+        )
+        with tenant_session(verified["org_id"]) as session:
+            org = session.query(Org).one()
+            org.plan = "trial"
+            session.flush()
+
+        response = self._ask(client, verified)
+        assert response.status_code == 409
+        assert response.json()["detail"]["kind"] == "cap_exceeded"
+        assert "no paid competitor lookups" in response.json()["detail"]["message"]
+        assert bought == []
+
+    def test_nothing_is_bought_once_the_allowance_is_gone(
+        self, client, verified, monkeypatch
+    ):
+        self._allow(monkeypatch)
+        limit = metering.PLANS["starter"].gap_lookups_per_month
+        for _ in range(limit):
+            assert self._ask(client, verified).status_code == 200
+
+        bought: list = []
+        monkeypatch.setattr(
+            dataforseo, "link_gap", lambda **k: bought.append(k) or pytest.fail("bought")
+        )
+        response = self._ask(client, verified)
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert detail["kind"] == "cap_exceeded"
+        assert detail["used"] == limit
+        assert detail["limit"] == limit
+        # The point of the cap: the refusal happened before the money moved.
+        assert bought == []
+
+    def test_a_big_lookup_counts_as_one_lookup(self, client, verified, monkeypatch):
+        """The correctness of the whole cap.
+
+        A `backlink_gap_query` event's quantity is referring domains returned,
+        so a cap that summed quantity would read one 400-row lookup as 400
+        lookups and refuse the next one with the allowance almost untouched.
+        """
+        self._allow(monkeypatch, rows=400)
+        assert self._ask(client, verified).status_code == 200
+        with tenant_session(verified["org_id"]) as session:
+            assert repository.gap_lookups_used_in_period(session) == 1
+            decision = repository.cap_for_gap_lookup(session)
+        assert decision.refused is False
+        assert decision.used == 1
+
+    def test_the_answer_says_what_is_left(self, client, verified, monkeypatch):
+        self._allow(monkeypatch)
+        body = self._ask(client, verified).json()
+        limit = metering.PLANS["starter"].gap_lookups_per_month
+        assert body["allowance"] == {
+            "plan": "starter",
+            "limit": limit,
+            "used_before_this": 0,
+            "remaining_after_this": limit - 1,
+        }
+
+    def test_last_periods_lookups_do_not_count_against_this_one(
+        self, client, verified, monkeypatch
+    ):
+        self._allow(monkeypatch)
+        assert self._ask(client, verified).status_code == 200
+        later = NOW + dt.timedelta(days=62)
+        with tenant_session(verified["org_id"]) as session:
+            assert repository.gap_lookups_used_in_period(session, now=later) == 0
+
+    def test_the_cap_is_a_hard_ceiling_with_no_overage(self):
+        """Unlike pages, which may run over and be priced.
+
+        The other allowances meter work on our own machines, where an overage
+        is a business decision. This one meters money leaving for a supplier,
+        and an allowance that silently becomes a bill is the wrong default for
+        spend somebody else triggers.
+        """
+        for plan in metering.PLANS.values():
+            decision = metering.decide_gap_lookups(
+                plan.gap_lookups_per_month, plan=plan
+            )
+            assert decision.refused
+            assert decision.overage == 0
+
+    def test_every_plan_declares_an_allowance(self):
+        """A new plan without one would silently allow nothing."""
+        for name, plan in metering.PLANS.items():
+            assert isinstance(plan.gap_lookups_per_month, int), name
+            assert plan.gap_lookups_per_month >= 0, name
+
+    def test_a_refusal_carries_the_arithmetic_behind_it(self):
+        decision = metering.decide_gap_lookups(7, plan=metering.PLANS["starter"])
+        assert decision.summary()["used"] == 7
+        assert decision.summary()["limit"] == 10
+        assert "7 of 10" in decision.reason

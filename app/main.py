@@ -2431,6 +2431,20 @@ def backlink_gap(
                     ),
                 },
             )
+        # Read before the money moves, in the same session that just proved
+        # ownership. A cap checked after the call would be a record of
+        # overspend rather than a limit on it.
+        decision = repository.cap_for_gap_lookup(session)
+        if decision.refused:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "kind": "cap_exceeded",
+                    "message": decision.reason,
+                    "limit": decision.limit,
+                    "used": decision.used,
+                },
+            )
         origin = site.origin
 
     try:
@@ -2475,4 +2489,14 @@ def backlink_gap(
             site_id=site_id,
             site=site,
         )
-    return {**report, "supplier_cost_usd": found.cost_usd}
+    return {
+        **report,
+        "supplier_cost_usd": found.cost_usd,
+        # Said in every answer, so the ceiling is visible before it is hit.
+        "allowance": {
+            "plan": decision.plan,
+            "limit": decision.limit,
+            "used_before_this": decision.used,
+            "remaining_after_this": max(0, decision.limit - decision.used - 1),
+        },
+    }

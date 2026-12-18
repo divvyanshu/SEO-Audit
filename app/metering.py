@@ -168,6 +168,13 @@ class Plan:
     pages_per_month: int
     sites: int
     overage_micros_per_page: Optional[int]
+    # Paid competitor lookups a month (milestone 23). A hard ceiling on every
+    # plan, with no overage field and deliberately so: the other allowances
+    # meter work this service does on its own machines, where an overage is a
+    # business decision. This one meters money leaving for a supplier, and an
+    # allowance that silently becomes a bill is the wrong default for spend
+    # somebody else triggers.
+    gap_lookups_per_month: int = 0
 
     @property
     def has_overage(self) -> bool:
@@ -183,6 +190,7 @@ PLANS: dict[str, Plan] = {
         name="trial",
         price_micros=0,
         pages_per_month=100,
+        gap_lookups_per_month=0,
         sites=1,
         overage_micros_per_page=None,
     ),
@@ -190,6 +198,7 @@ PLANS: dict[str, Plan] = {
         name="starter",
         price_micros=2_900 * MICROS_PER_UNIT,
         pages_per_month=1_000,
+        gap_lookups_per_month=10,
         sites=3,
         overage_micros_per_page=None,
     ),
@@ -197,6 +206,7 @@ PLANS: dict[str, Plan] = {
         name="growth",
         price_micros=9_900 * MICROS_PER_UNIT,
         pages_per_month=5_000,
+        gap_lookups_per_month=50,
         sites=10,
         overage_micros_per_page=2 * MICROS_PER_UNIT,
     ),
@@ -204,6 +214,7 @@ PLANS: dict[str, Plan] = {
         name="scale",
         price_micros=29_900 * MICROS_PER_UNIT,
         pages_per_month=25_000,
+        gap_lookups_per_month=200,
         sites=50,
         overage_micros_per_page=1_500_000,
     ),
@@ -376,6 +387,48 @@ def decide_pages(requested: int, *, used: int, plan: Plan) -> CapDecision:
         requested=requested,
         used=used,
         limit=plan.pages_per_month,
+        plan=plan.name,
+        reason=reason,
+    )
+
+
+def decide_gap_lookups(used: int, *, plan: Plan) -> CapDecision:
+    """Whether one more paid competitor lookup is allowed this period.
+
+    **Why this counts lookups rather than dollars.** A dollar cap cannot be
+    enforced: the supplier reports what a call cost in its reply, so the figure
+    only exists once the money is gone. A count can be checked first, and it
+    bounds the spend anyway, because the per-call cost has a ceiling - the row
+    limit is capped at `dataforseo.MAX_ROWS`, so one lookup cannot cost more
+    than the request fee plus that many rows. Capping calls is therefore a
+    spend cap with the arithmetic done in the one direction that can refuse
+    before anything is spent.
+
+    `trial` allows none at all. That is the obvious abuse: a free signup should
+    not be able to spend the product's supplier balance, and a trial that could
+    is a trial somebody will automate.
+    """
+    if used < 0:
+        raise ValueError("used lookups cannot be negative")
+    remaining = max(0, plan.gap_lookups_per_month - used)
+    allowed = 1 if remaining > 0 else 0
+    if allowed:
+        reason = (
+            f"{used} of {plan.gap_lookups_per_month} paid lookup(s) used this "
+            f"period on plan {plan.name}"
+        )
+    elif plan.gap_lookups_per_month == 0:
+        reason = f"plan {plan.name} includes no paid competitor lookups"
+    else:
+        reason = (
+            f"plan {plan.name} includes {plan.gap_lookups_per_month} paid "
+            f"lookup(s) a month and {used} have been used this period"
+        )
+    return CapDecision(
+        allowed=allowed,
+        requested=1,
+        used=used,
+        limit=plan.gap_lookups_per_month,
         plan=plan.name,
         reason=reason,
     )
@@ -623,6 +676,7 @@ __all__ = [
     "build_statement",
     "check_kind",
     "decide_pages",
+    "decide_gap_lookups",
     "decide_sites",
     "format_micros",
     "pages_used",
