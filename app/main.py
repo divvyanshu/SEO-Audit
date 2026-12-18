@@ -57,6 +57,7 @@ import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
+from pydantic import ValidationError as PydanticValidationError
 
 import engine_ext
 from app import email as email_module
@@ -195,6 +196,8 @@ WHOLE_ANSWER: dict[str, str] = {
     "GET /app": "every site the org has; a plan caps how many there can be",
     "GET /app/signin": "a sign-in form, which has nothing to page through",
     "GET /app/sites/{site_id}": "one page of findings, which says how many more there are",
+    "GET /app/sites/new": "a form, plus the plan's site allowance",
+    "GET /app/sites/{site_id}/verify": "the three things a customer may publish",
 }
 
 
@@ -1888,6 +1891,11 @@ RECORDED_WRITES = {
     "POST /org/close": "org.closed",
     "POST /sites/{site_id}/backlinks/imports": "backlinks.imported",
     "POST /sites/{site_id}/backlinks/gap": "backlinks.gap_queried",
+    # The browser's own versions of three recorded acts. Each calls the same
+    # repository function the JSON route does, so the activity line is written
+    # once, by the same code, whichever surface asked.
+    "POST /app/sites": "site.added",
+    "POST /app/sites/{site_id}/run": "run.requested",
     # Signing in and out are already recorded by `app.auth` against the
     # session itself, so the browser forms that drive them are listed as
     # unrecorded below rather than recording a second, duplicate line.
@@ -1930,6 +1938,9 @@ UNRECORDED_WRITES = {
     # activity line naming the address would undo that in the one place a
     # reader can see it.
     "POST /app/signin": "an unauthenticated request that must not confirm an address exists",
+    # A check is an observation, exactly as the JSON route's is: it reads what
+    # the customer published and records the outcome on the site row.
+    "POST /app/sites/{site_id}/verify": "observation",
     "POST /app/code": "the exchange itself is the recorded act",
     "POST /app/signout": "ends a session; the session row is the record",
     # Your own inbox, nobody else's business. A line saying somebody turned
@@ -2579,6 +2590,18 @@ def _page(
     )
 
 
+def _first_message(exc: PydanticValidationError) -> str:
+    """The first validation complaint, in the validator's own words.
+
+    Pydantic prefixes its own framing; the sentence the validator wrote is
+    what a person needs, so it is the sentence they get.
+    """
+    for error in exc.errors():
+        message = str(error.get("msg", ""))
+        return message.removeprefix("Value error, ").strip() or "That address is not a site."
+    return "That address is not a site."
+
+
 def _browser_caller(request: Request) -> tuple[Optional[auth.Caller], Optional[str]]:
     """Who is signed in on this browser, if anybody.
 
@@ -2745,6 +2768,25 @@ def ui_sites(request: Request):
     )
 
 
+# Declared before `/app/sites/{site_id}`, and it has to stay there. FastAPI
+# matches routes in declaration order, so with the parameterised route first
+# this path is read as a site id, "new" fails to parse as a UUID, and the page
+# answers 422 instead of existing. A test holds this order in place.
+@app.get("/app/sites/new", response_class=HTMLResponse)
+def ui_new_site(request: Request):
+    caller, token = _signed_in_or_redirect(request)
+    with tenant_session(caller.org_id) as session:
+        plan = repository.plan_for_org(session, caller.org_id)
+        used = repository.site_count(session)
+    return _page(
+        request,
+        "new_site.html",
+        {"plan": plan.name, "limit": plan.sites, "used": used, "origin": ""},
+        caller=caller,
+        session_token=token,
+    )
+
+
 @app.get("/app/sites/{site_id}", response_class=HTMLResponse)
 def ui_site(request: Request, site_id: uuid.UUID):
     caller, token = _signed_in_or_redirect(request)
@@ -2759,7 +2801,7 @@ def ui_site(request: Request, site_id: uuid.UUID):
         counts = repository.count_findings_for_site(session, site_id)
         rows = [_finding_out(row) for row in found]
         total = sum(counts.values())
-        view = {"origin": site.origin, "verified_at": site.verified_at}
+        view = {"id": site.id, "origin": site.origin, "verified_at": site.verified_at}
     return _page(
         request,
         "findings.html",
@@ -2772,3 +2814,204 @@ def ui_site(request: Request, site_id: uuid.UUID):
         caller=caller,
         session_token=token,
     )
+
+
+@app.post("/app/sites")
+async def ui_add_site(request: Request):
+    """Add a site from the browser.
+
+    Calls `repository.add_site`, which is the same function `POST /sites`
+    calls, so the plan cap, the duplicate check and the "unverified by
+    construction" guarantee are the ones already tested - not a second set
+    that could disagree with them.
+    """
+    caller, token = _signed_in_or_redirect(request)
+    form = await _form(request)
+    try:
+        browser.check_csrf(token, form.get(browser.CSRF_FIELD))
+    except browser.CsrfInvalid:
+        raise HTTPException(status_code=403, detail="invalid form token")
+
+    origin = (form.get("origin") or "").strip()
+
+    def again(message: str, status: int = 400):
+        with tenant_session(caller.org_id) as session:
+            plan = repository.plan_for_org(session, caller.org_id)
+            used = repository.site_count(session)
+        return _page(
+            request,
+            "new_site.html",
+            {
+                "plan": plan.name, "limit": plan.sites, "used": used,
+                "origin": origin, "error": message,
+            },
+            status_code=status,
+            caller=caller,
+            session_token=token,
+        )
+
+    if not origin:
+        return again("Enter the site's address.")
+
+    # Validated by `SiteBody`, the same model `POST /sites` is validated by.
+    # A form post does not go through Pydantic, so without this the browser
+    # is a way around `_a_real_origin` - and that validator is the only thing
+    # standing between the database and rows like "not a url" or
+    # "ftp://example.in", which are not sites and can never be verified.
+    try:
+        checked = SiteBody(origin=origin)
+    except PydanticValidationError as exc:
+        return again(_first_message(exc))
+
+    with tenant_session(caller.org_id) as session:
+        try:
+            site = repository.add_site(
+                session, org_id=caller.org_id, origin=checked.origin
+            )
+        except metering.CapExceeded as exc:
+            return again(exc.decision.reason, status=409)
+        except repository.DuplicateOrigin as exc:
+            return again(
+                "That site is already on this account, retired rather than live."
+                if exc.archived
+                else "That site is already on this account.",
+                status=409,
+            )
+        activity.record(
+            session,
+            caller=caller,
+            action="site.added",
+            subject=site.origin,
+            detail={"vertical": site.vertical},
+            site=site,
+        )
+        site_id = site.id
+    return RedirectResponse(f"/app/sites/{site_id}/verify", status_code=303)
+
+
+def _verify_page(request, caller, token, site, *, error=None, status_code=200):
+    """The verification page, built once and used by every route that shows it.
+
+    The instructions come from `verification.instructions`, the same function
+    the JSON route serves, so the UI cannot drift into telling somebody to
+    publish something the checker does not look for.
+    """
+    methods = [
+        {
+            **verification.instructions(site.origin, site.verify_token, method),
+            "label": _VERIFY_LABELS[method],
+        }
+        for method in verification.SELF_SERVE_METHODS
+    ]
+    return _page(
+        request,
+        "verify.html",
+        {
+            "site": {"id": site.id, "origin": site.origin},
+            "methods": methods,
+            "last_error": error if error is not None else site.verification_error,
+        },
+        status_code=status_code,
+        caller=caller,
+        session_token=token,
+    )
+
+
+@app.get("/app/sites/{site_id}/verify", response_class=HTMLResponse)
+def ui_verify_site(request: Request, site_id: uuid.UUID):
+    caller, token = _signed_in_or_redirect(request)
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        if site.verified_at is not None:
+            return RedirectResponse(f"/app/sites/{site_id}", status_code=303)
+        return _verify_page(request, caller, token, site)
+
+
+_VERIFY_LABELS = {
+    "dns_txt": "A DNS TXT record",
+    "file": "A file on the site",
+    "meta": "A tag on the home page",
+}
+
+
+@app.post("/app/sites/{site_id}/verify")
+async def ui_check_verification(request: Request, site_id: uuid.UUID):
+    """Check what the customer published.
+
+    A failed check is an answer, not an error: the page re-renders with the
+    reason next to the instructions, which is where somebody fixing it is
+    looking. The cooldown is the API's, for the same reason - a check fetches
+    somebody's DNS or home page, and a button is easy to lean on.
+    """
+    caller, token = _signed_in_or_redirect(request)
+    form = await _form(request)
+    try:
+        browser.check_csrf(token, form.get(browser.CSRF_FIELD))
+    except browser.CsrfInvalid:
+        raise HTTPException(status_code=403, detail="invalid form token")
+
+    method = (form.get("method") or "").strip()
+    if method not in verification.SELF_SERVE_METHODS:
+        raise HTTPException(status_code=422, detail="unknown verification method")
+
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        last = site.verification_checked_at
+        if last is not None:
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=timezone.utc)
+            waited = (datetime.now(timezone.utc) - last).total_seconds()
+            if waited < VERIFY_CHECK_COOLDOWN_SECONDS:
+                # Rendered rather than redirected, and nothing is written: a
+                # refused check is not an observation, so recording it would
+                # overwrite the real last error with our own rate limit.
+                return _verify_page(
+                    request, caller, token, site,
+                    error=(
+                        "A check just ran for this site. Wait "
+                        f"{int(VERIFY_CHECK_COOLDOWN_SECONDS - waited)} seconds "
+                        "and try again."
+                    ),
+                    status_code=429,
+                )
+        result = verification.verify(site.origin, site.verify_token, method)
+        repository.record_verification(session, site, result)
+    # Redirect either way. A failed check is an answer, and the answer lives
+    # next to the instructions, which is where somebody fixing it is looking.
+    return RedirectResponse(f"/app/sites/{site_id}/verify", status_code=303)
+
+
+@app.post("/app/sites/{site_id}/run")
+async def ui_request_run(request: Request, site_id: uuid.UUID):
+    """Ask for an audit now. Queues it; the worker does the crawling."""
+    caller, token = _signed_in_or_redirect(request)
+    form = await _form(request)
+    try:
+        browser.check_csrf(token, form.get(browser.CSRF_FIELD))
+    except browser.CsrfInvalid:
+        raise HTTPException(status_code=403, detail="invalid form token")
+
+    with tenant_session(caller.org_id) as session:
+        site = _site_or_404(session, site_id)
+        try:
+            # The capability, minted the one way it can be. A button that
+            # skipped this would be the whole verification story undone by a
+            # convenience.
+            verification.authorise(site)
+        except verification.SiteNotVerified:
+            return RedirectResponse(f"/app/sites/{site_id}/verify", status_code=303)
+        if repository.active_run(session, site_id) is not None:
+            return RedirectResponse(f"/app/sites/{site_id}", status_code=303)
+        decision = repository.cap_for_site_run(session, site, site.pages_budget)
+        if decision.refused:
+            return RedirectResponse(f"/app/sites/{site_id}", status_code=303)
+        scheduler.request_run_now(session, site)
+        activity.record(
+            session,
+            caller=caller,
+            action="run.requested",
+            subject=site.origin,
+            detail={"pages_allowed": decision.allowed},
+            site=site,
+        )
+    return RedirectResponse(f"/app/sites/{site_id}", status_code=303)

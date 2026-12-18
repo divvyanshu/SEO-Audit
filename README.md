@@ -41,6 +41,7 @@ finally be exposed to the people it is for.
 | 22. Competitor gap | **done** (one paid DataForSEO lookup, owner-only, metered) |
 | 23. Spend cap | **done** (hard per-plan ceiling on paid lookups, checked before the call) |
 | 24. Browser UI | **done** (server-rendered sign-in, sites and findings; httpOnly cookie, CSRF) |
+| 25. Self-serve site setup | **done** (add a site, prove ownership, ask for a run — from the browser) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -539,6 +540,42 @@ The UI tests run over `https://testserver` for a related reason — a `Secure`
 cookie is never sent over plain http, so testing on http would have meant
 either a suite that looks broken or setting the insecure opt-out and testing a
 cookie production never issues.
+
+### Self-serve setup, and three bugs the tests found
+
+A customer can now add a site, publish one of three proofs of ownership, and
+ask for a run, without an API client. Each page drives the same function the
+JSON route drives — `repository.add_site`, `verification.instructions`,
+`verification.verify`, `verification.authorise`, `scheduler.request_run_now` —
+so the plan cap, the duplicate check, the cooldown and the crawl capability
+are the ones already tested, not a second set that could disagree.
+
+`verification.SELF_SERVE_METHODS` decides what the page offers, so `gsc` is
+absent: it needs an OAuth connection, and a button for it would be a dead end.
+
+Three things went wrong and are worth recording.
+
+**The form was a way around the origin validator.** `SiteBody._a_real_origin`
+is the only thing standing between the database and rows like `not a url`,
+`ftp://example.in` or `https://example.in/some/path` — none of which are
+sites, and none of which can ever be verified. A form post does not go through
+Pydantic, so the browser bypassed it completely. The route now constructs
+`SiteBody` itself rather than growing a second validator that could drift.
+
+**`/app/sites/new` did not exist.** It was declared after
+`/app/sites/{site_id}`, and FastAPI matches in declaration order, so "new" was
+read as a site id, failed to parse as a UUID, and the page answered 422. The
+order is now pinned by a test, because reordering them breaks it silently.
+
+**A refused check would have overwritten the real failure.** The first draft
+recorded the cooldown message on the site row, which would have replaced "no
+TXT record found" — the thing the customer needs — with our own rate limit.
+A refused check is not an observation, so it now writes nothing.
+
+Two mutations in this milestone were invalid Python and were caught and redone:
+one passed `status_code` twice, one deleted a variable after the check that
+used it. A mutation that fails to compile, or that leaves the guard it claims
+to remove, proves nothing.
 
 ### What a surviving mutation found
 

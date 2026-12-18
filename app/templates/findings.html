@@ -14,7 +14,13 @@
   <div class="notice">
     This site has not been verified, so nothing has been crawled. Findings
     appear once ownership is proved.
+    <a href="/app/sites/{{ site.id }}/verify">Prove you own it</a>.
   </div>
+{% else %}
+  <form method="post" action="/app/sites/{{ site.id }}/run">
+    <input type="hidden" name="csrf_token" value="{{ csrf }}">
+    <button type="submit">Check this site now</button>
+  </form>
 {% endif %}
 
 {% for finding in findings %}

@@ -318,3 +318,229 @@ class TestTheTwoSurfacesAgree:
         )
         assert "<script>alert(1)</script>" not in rendered
         assert "&lt;script&gt;" in rendered
+
+
+class TestAddingASite:
+    def test_the_form_shows_the_plan_allowance(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        page = client.get("/app/sites/new")
+        assert page.status_code == 200
+        assert "starter" in page.text
+
+    def test_a_site_is_added_unverified_and_lands_on_the_proof_page(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        page = client.get("/app/sites/new")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        response = client.post(
+            "/app/sites",
+            data={"csrf_token": token, "origin": "https://two.example.in"},
+        )
+        assert response.status_code == 303
+        assert "/verify" in response.headers["location"]
+
+        with tenant_session(
+            auth.authenticate(client.cookies[browser.COOKIE_NAME]).org_id
+        ) as session:
+            added = (
+                session.query(Site).filter(Site.origin == "https://two.example.in").one()
+            )
+            # The guarantee the repository makes, read back through the UI.
+            assert added.verified_at is None
+
+    def test_it_needs_a_form_token(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        response = client.post("/app/sites", data={"origin": "https://three.example.in"})
+        assert response.status_code == 403
+
+    def test_a_duplicate_is_refused_with_a_reason_not_a_crash(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        page = client.get("/app/sites/new")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        response = client.post(
+            "/app/sites",
+            data={"csrf_token": token, "origin": "https://one.example.in"},
+        )
+        assert response.status_code == 409
+        assert "already" in response.text
+
+    def test_a_nonsense_address_is_refused_by_the_api_s_own_validator(
+        self, client, tenant
+    ):
+        _sign_in(client, tenant["email"])
+        page = client.get("/app/sites/new")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        # Each of these passes a lenient host check and is not a site. The
+        # form has no Pydantic layer of its own, so without routing through
+        # `SiteBody` the browser would be a way around the validator.
+        for junk in ("not a url", "example.in", "ftp://example.in",
+                     "https://example.in/some/path", "https://nodot"):
+            response = client.post(
+                "/app/sites", data={"csrf_token": token, "origin": junk}
+            )
+            assert response.status_code == 400, junk
+            assert "<form" in response.text, junk
+
+    def test_the_plan_cap_is_the_same_one_the_api_enforces(self, client, clean_db, monkeypatch):
+        """One site allowed, so the second is refused by `repository.add_site`."""
+        provisioning.provision_tenant(
+            name="Tiny", owner_email="tiny@tiny.example.in", plan="trial",
+            origins=("https://tiny.example.in",), now=NOW,
+        )
+        _sign_in(client, "tiny@tiny.example.in")
+        page = client.get("/app/sites/new")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        for n in range(12):
+            response = client.post(
+                "/app/sites",
+                data={"csrf_token": token, "origin": f"https://x{n}.example.in"},
+            )
+            if response.status_code == 409:
+                assert "cap" in response.text.lower() or "allow" in response.text.lower()
+                return
+        pytest.fail("the plan cap never engaged")
+
+
+class TestProvingOwnership:
+    def test_the_page_shows_all_three_self_serve_methods(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        page = client.get(f"/app/sites/{tenant['site_id']}/verify")
+        assert page.status_code == 200
+        for method in verification.SELF_SERVE_METHODS:
+            assert method in page.text
+
+    def test_it_shows_the_token_the_checker_actually_looks_for(self, client, tenant):
+        """The UI must not invent its own instructions."""
+        _sign_in(client, tenant["email"])
+        page = client.get(f"/app/sites/{tenant['site_id']}/verify")
+        with tenant_session(
+            auth.authenticate(client.cookies[browser.COOKIE_NAME]).org_id
+        ) as session:
+            site = session.query(Site).one()
+            expected = verification.txt_record_value(site.verify_token)
+        assert expected in page.text
+
+    def test_a_failed_check_is_an_answer_not_an_error(self, client, tenant, monkeypatch):
+        monkeypatch.setattr(
+            verification,
+            "verify",
+            lambda origin, token, method: verification.VerificationResult(
+                ok=False, method=method, detail="no TXT record found",
+                checked_at=dt.datetime.now(dt.timezone.utc),
+            ),
+        )
+        _sign_in(client, tenant["email"])
+        page = client.get(f"/app/sites/{tenant['site_id']}/verify")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        response = client.post(
+            f"/app/sites/{tenant['site_id']}/verify",
+            data={"csrf_token": token, "method": "dns_txt"},
+        )
+        assert response.status_code == 303
+        after = client.get(f"/app/sites/{tenant['site_id']}/verify")
+        assert "no TXT record found" in after.text
+
+    def test_an_unknown_method_is_refused(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        page = client.get(f"/app/sites/{tenant['site_id']}/verify")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        response = client.post(
+            f"/app/sites/{tenant['site_id']}/verify",
+            data={"csrf_token": token, "method": "just_trust_me"},
+        )
+        assert response.status_code == 422
+
+    def test_gsc_is_not_offered_as_a_self_serve_method(self, client, tenant):
+        """It needs an OAuth connection, so a button here would mislead."""
+        _sign_in(client, tenant["email"])
+        page = client.get(f"/app/sites/{tenant['site_id']}/verify")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        response = client.post(
+            f"/app/sites/{tenant['site_id']}/verify",
+            data={"csrf_token": token, "method": "gsc"},
+        )
+        assert response.status_code == 422
+
+    def test_a_check_needs_a_form_token(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        response = client.post(
+            f"/app/sites/{tenant['site_id']}/verify", data={"method": "dns_txt"}
+        )
+        assert response.status_code == 403
+
+    def test_checking_twice_at_once_is_refused_without_overwriting_the_real_error(
+        self, client, tenant, monkeypatch
+    ):
+        monkeypatch.setattr(
+            verification,
+            "verify",
+            lambda origin, token, method: verification.VerificationResult(
+                ok=False, method=method, detail="the real reason",
+                checked_at=dt.datetime.now(dt.timezone.utc),
+            ),
+        )
+        _sign_in(client, tenant["email"])
+        page = client.get(f"/app/sites/{tenant['site_id']}/verify")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        data = {"csrf_token": token, "method": "dns_txt"}
+        client.post(f"/app/sites/{tenant['site_id']}/verify", data=data)
+        second = client.post(f"/app/sites/{tenant['site_id']}/verify", data=data)
+        assert second.status_code == 429
+        assert "Wait" in second.text
+        # And the genuine failure is still the one on record.
+        with tenant_session(
+            auth.authenticate(client.cookies[browser.COOKIE_NAME]).org_id
+        ) as session:
+            # Stored with the method that produced it, which is what the
+            # JSON route records too.
+            assert "the real reason" in session.query(Site).one().verification_error
+
+
+class TestAskingForARun:
+    def test_an_unverified_site_cannot_be_crawled_from_the_browser(self, client, tenant):
+        """The invariant the whole product rests on, reached through a button."""
+        _sign_in(client, tenant["email"])
+        page = client.get("/app")
+        token = re.search(r'name="csrf_token" value="([0-9a-f]+)"', page.text).group(1)
+        response = client.post(
+            f"/app/sites/{tenant['site_id']}/run", data={"csrf_token": token}
+        )
+        assert response.status_code == 303
+        assert response.headers["location"].endswith("/verify")
+        with tenant_session(
+            auth.authenticate(client.cookies[browser.COOKIE_NAME]).org_id
+        ) as session:
+            assert repository.active_run(session, tenant["site_id"]) is None
+
+    def test_the_button_is_not_even_shown_for_an_unverified_site(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        page = client.get(f"/app/sites/{tenant['site_id']}")
+        assert "Check this site now" not in page.text
+
+    def test_a_run_needs_a_form_token(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        response = client.post(f"/app/sites/{tenant['site_id']}/run", data={})
+        assert response.status_code == 403
+
+
+class TestTheRouteOrderThatBitMe:
+    """`/app/sites/new` must be declared before `/app/sites/{site_id}`.
+
+    With the parameterised route first, FastAPI reads "new" as a site id, it
+    fails to parse as a UUID, and the page answers 422 rather than existing.
+    Reordering them is a silent break, so it is pinned here.
+    """
+
+    def test_new_is_declared_before_the_site_id_route(self):
+        from fastapi.routing import APIRoute
+
+        from app.main import app
+
+        paths = [
+            r.path for r in app.routes
+            if isinstance(r, APIRoute) and "GET" in r.methods
+        ]
+        assert paths.index("/app/sites/new") < paths.index("/app/sites/{site_id}")
+
+    def test_and_the_page_really_answers(self, client, tenant):
+        _sign_in(client, tenant["email"])
+        assert client.get("/app/sites/new").status_code == 200

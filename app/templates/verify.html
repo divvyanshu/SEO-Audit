@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Verify {{ site.origin }} — SEO Agent{% endblock %}
+{% block body %}
+<h1>Prove you own {{ site.origin }}</h1>
+<p class="sub">
+  Publish any one of these, then check. Nothing on this site is fetched until
+  one of them succeeds.
+</p>
+
+{% if last_error %}
+  <div class="error">
+    Last check: {{ last_error }}
+  </div>
+{% endif %}
+
+{% for how in methods %}
+  <div class="card">
+    <div class="row">
+      <strong>{{ how.label }}</strong>
+      <span class="spacer"></span>
+      <span class="tag">{{ how.method }}</span>
+    </div>
+    {% if how.method == 'dns_txt' %}
+      <p class="muted">Add a TXT record at either name:</p>
+      <p><code>{% for name in how.names %}{{ name }}{{ ', ' if not loop.last }}{% endfor %}</code></p>
+      <p><code>{{ how.value }}</code></p>
+    {% elif how.method == 'file' %}
+      <p class="muted">Serve this file:</p>
+      <p><code>{{ how.url }}</code></p>
+      <p class="muted">containing exactly:</p>
+      <p><code>{{ how.contents }}</code></p>
+    {% elif how.method == 'meta' %}
+      <p class="muted">Put this in the &lt;head&gt; of {{ how.url }}:</p>
+      <p><code>{{ how.tag }}</code></p>
+    {% endif %}
+    <p class="muted">{{ how.note }}</p>
+    <form method="post" action="/app/sites/{{ site.id }}/verify">
+      <input type="hidden" name="csrf_token" value="{{ csrf }}">
+      <input type="hidden" name="method" value="{{ how.method }}">
+      <button type="submit">Check this now</button>
+    </form>
+  </div>
+{% endfor %}
+
+<p class="muted">
+  <a href="/app/sites/{{ site.id }}">Back to {{ site.origin }}</a>
+</p>
+{% endblock %}

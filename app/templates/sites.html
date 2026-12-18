@@ -3,6 +3,7 @@
 {% block body %}
 <h1>Your sites</h1>
 <p class="sub">{{ sites|length }} site{{ '' if sites|length == 1 else 's' }} on the {{ plan }} plan.</p>
+{% if signed_in %}<p><a class="button" href="/app/sites/new">Add a site</a></p>{% endif %}
 {% for site in sites %}
   <div class="card">
     <div class="row">
@@ -19,6 +20,7 @@
         {% if site.last_run_at %}Last checked {{ site.last_run_at }}.{% else %}Not checked yet.{% endif %}
       {% else %}
         Nothing is crawled until ownership is proved.
+        <a href="/app/sites/{{ site.id }}/verify">Prove it now</a>.
       {% endif %}
     </p>
   </div>

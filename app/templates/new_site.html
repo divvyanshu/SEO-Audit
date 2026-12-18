@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Add a site — SEO Agent{% endblock %}
+{% block body %}
+<h1>Add a site</h1>
+<p class="sub">
+  {{ used }} of {{ limit }} site{{ '' if limit == 1 else 's' }} used on the {{ plan }} plan.
+</p>
+<form method="post" action="/app/sites">
+  <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div class="card">
+    <label for="origin">Site address</label>
+    <input id="origin" name="origin" type="text" required autofocus
+           placeholder="https://example.in" spellcheck="false" value="{{ origin or '' }}">
+    <p class="muted">
+      The scheme and host only. Nothing is crawled until you prove you own it.
+    </p>
+  </div>
+  <button type="submit">Add site</button>
+</form>
+{% endblock %}
