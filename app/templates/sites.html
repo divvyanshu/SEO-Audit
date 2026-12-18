@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Your sites — SEO Agent{% endblock %}
+{% block body %}
+<h1>Your sites</h1>
+<p class="sub">{{ sites|length }} site{{ '' if sites|length == 1 else 's' }} on the {{ plan }} plan.</p>
+{% for site in sites %}
+  <div class="card">
+    <div class="row">
+      <strong><a href="/app/sites/{{ site.id }}">{{ site.origin }}</a></strong>
+      <span class="spacer"></span>
+      {% if site.verified_at %}
+        <span class="tag">verified</span>
+      {% else %}
+        <span class="tag attention">not verified</span>
+      {% endif %}
+    </div>
+    <p class="muted">
+      {% if site.verified_at %}
+        {% if site.last_run_at %}Last checked {{ site.last_run_at }}.{% else %}Not checked yet.{% endif %}
+      {% else %}
+        Nothing is crawled until ownership is proved.
+      {% endif %}
+    </p>
+  </div>
+{% else %}
+  <div class="notice">No sites yet.</div>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}{{ site.origin }} — SEO Agent{% endblock %}
+{% block body %}
+<h1>{{ site.origin }}</h1>
+<p class="sub">
+  {% if total %}
+    Showing {{ findings|length }} of {{ total }} open finding{{ '' if total == 1 else 's' }}.
+  {% else %}
+    No open findings.
+  {% endif %}
+</p>
+
+{% if not site.verified_at %}
+  <div class="notice">
+    This site has not been verified, so nothing has been crawled. Findings
+    appear once ownership is proved.
+  </div>
+{% endif %}
+
+{% for finding in findings %}
+  <div class="card">
+    <div class="row">
+      <strong>{{ finding.means or finding.check_id }}</strong>
+      <span class="spacer"></span>
+      {% if finding.flag_only %}
+        <span class="tag attention">for review</span>
+      {% endif %}
+      <span class="tag">{{ finding.severity }}</span>
+    </div>
+    <p class="muted">{{ finding.message }}</p>
+    <p class="muted"><a href="{{ finding.url }}" rel="noopener nofollow">{{ finding.url }}</a></p>
+    {% if finding.note %}<p class="muted">{{ finding.note }}</p>{% endif %}
+  </div>
+{% endfor %}
+
+{% if has_more %}
+  <p class="muted">
+    More than this page can show. The rest are available through the API; a
+    paged view here is the next thing to build.
+  </p>
+{% endif %}
+{% endblock %}

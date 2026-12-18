@@ -40,6 +40,7 @@ finally be exposed to the people it is for.
 | 21. Off-page | **done** (links imported from the customer's GSC export; reclamation; flags) |
 | 22. Competitor gap | **done** (one paid DataForSEO lookup, owner-only, metered) |
 | 23. Spend cap | **done** (hard per-plan ceiling on paid lookups, checked before the call) |
+| 24. Browser UI | **done** (server-rendered sign-in, sites and findings; httpOnly cookie, CSRF) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -494,6 +495,60 @@ name there when competitor gap analysis is worth paying for. It is declared
 rather than assumed because an index measures a different thing from Search
 Console, and a profile mixing the two with no column saying which is which is
 a number nobody can check.
+
+## The browser UI
+
+Server-rendered Jinja templates at `/app`, so there is no Node toolchain, no
+bundle to keep in step with the API and no second deploy target. Autoescaping
+is the reason for a template engine rather than string formatting: a finding's
+message and a page title both quote somebody else's website, and they are
+rendered here.
+
+Every page is a thin reader of the same repository functions the JSON API
+calls, so the two surfaces cannot drift into disagreeing about what is true.
+
+### The cookie, and the CSRF story auth declined to invent
+
+`app/auth.py` had said why it issued no cookies — *"a `Set-Cookie` with no
+front end to receive it would mean inventing a CSRF story for a surface that
+does not exist."* That surface now exists, so `app/browser.py` is that story,
+deliberately a **separate module**: the credential core is audited and heavily
+tested, nothing here changes how a token is minted, hashed or resolved, and
+its claims stay true.
+
+A session lasts fourteen days. That long a credential in `localStorage` is
+readable by any script that gets into the page, so one XSS becomes two weeks of
+account access — hence `httponly`, which costs a CSRF defence and is worth it.
+
+Two independent defences, because each covers what the other does not:
+`samesite=lax` stops a cross-site POST carrying the cookie at all, and a signed
+token in every form covers same-site injection, a subdomain the customer also
+runs, and browsers that ignore the attribute. The form token is
+`HMAC(subkey, session_token)`, so it is **bound to one session** — another
+customer's valid token is refused, which a bare double-submit cookie cannot
+promise. The subkey is derived from the existing keyring with a
+domain-separation label, so it needs no new secret to deploy and is not the
+same bytes as the AES key.
+
+No keyring means no form token and a raised error, never an unsigned form: a
+CSRF defence that silently degrades looks present in review and is absent in
+production. `Secure` is on by default and only `SEO_AGENT_ALLOW_INSECURE_COOKIE`
+turns it off, loudly, every time it is read.
+
+The UI tests run over `https://testserver` for a related reason — a `Secure`
+cookie is never sent over plain http, so testing on http would have meant
+either a suite that looks broken or setting the insecure opt-out and testing a
+cookie production never issues.
+
+### What a surviving mutation found
+
+A mutation that turned the sign-in form into an account enumerator **passed**.
+The reason was instructive: the route had an `except InvalidCredential` that
+could never fire, because `request_login` returns `issued=False` for an unknown
+address rather than raising. Dead error handling that looked like it was doing
+the enumeration defence. Meanwhile the exception it *can* raise, `RateLimited`,
+was unhandled — a 500 for any customer who asked for a code twice. Both fixed,
+and both now have mutations that fail.
 
 ## The one thing this product pays for
 

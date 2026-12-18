@@ -60,7 +60,14 @@ from pydantic import BaseModel, Field, field_validator
 
 import engine_ext
 from app import email as email_module
-from app import activity, auth, backlinks, catalogue, dataforseo, export, metering
+import urllib.parse
+from pathlib import Path
+
+from fastapi import Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+
+from app import activity, auth, backlinks, browser, catalogue, dataforseo, export, metering
 from app import oauth
 from app import proposals
 from app import repository, runner
@@ -181,6 +188,13 @@ WHOLE_ANSWER: dict[str, str] = {
     "GET /org/export": "the whole point is that it is everything (milestone 18)",
     "GET /sites/{site_id}/backlinks": "one summary of the latest upload, with "
     "its own top-ten lists already bounded",
+    # The browser UI (milestone 24). A page is a whole answer by nature: it
+    # renders what fits and says when there is more, rather than handing the
+    # reader a cursor. The findings page borrows the API's page size and
+    # prints the count it did not show.
+    "GET /app": "every site the org has; a plan caps how many there can be",
+    "GET /app/signin": "a sign-in form, which has nothing to page through",
+    "GET /app/sites/{site_id}": "one page of findings, which says how many more there are",
 }
 
 
@@ -1874,6 +1888,9 @@ RECORDED_WRITES = {
     "POST /org/close": "org.closed",
     "POST /sites/{site_id}/backlinks/imports": "backlinks.imported",
     "POST /sites/{site_id}/backlinks/gap": "backlinks.gap_queried",
+    # Signing in and out are already recorded by `app.auth` against the
+    # session itself, so the browser forms that drive them are listed as
+    # unrecorded below rather than recording a second, duplicate line.
     "POST /proposals/{proposal_id}/approve": "proposal.approved",
     "POST /proposals/{proposal_id}/reject": "proposal.rejected",
 }
@@ -1905,6 +1922,16 @@ UNRECORDED_WRITES = {
     # nothing and changes nothing, so there is no act to record - the same
     # reasoning as the verification check above it.
     "POST /sites/{site_id}/backlinks/reclaim": "observation",
+    # The browser forms. Each one drives a call that is already recorded where
+    # it happens, and recording the form as well would double every line.
+    #
+    # `POST /app/signin` is deliberately never recorded against an address:
+    # the route answers identically whether or not an account exists, and an
+    # activity line naming the address would undo that in the one place a
+    # reader can see it.
+    "POST /app/signin": "an unauthenticated request that must not confirm an address exists",
+    "POST /app/code": "the exchange itself is the recorded act",
+    "POST /app/signout": "ends a session; the session row is the record",
     # Your own inbox, nobody else's business. A line saying somebody turned
     # the weekly email off is surveillance of a personal preference, not a
     # record of something done to the account.
@@ -2500,3 +2527,248 @@ def backlink_gap(
             "remaining_after_this": max(0, decision.limit - decision.used - 1),
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# The browser UI (milestone 24).
+#
+# Server-rendered, so there is no Node toolchain, no second deploy target and
+# no bundle to keep in step with the API. Jinja autoescapes, which is why a
+# template engine rather than f-strings: a customer's page title and a
+# finding's message both come from somebody else's website, and they are
+# rendered here.
+#
+# Every page is a thin reader of the same functions the JSON API calls. No
+# route below reaches into the database in a way `/sites` or `/findings` does
+# not, so the two surfaces cannot drift into disagreeing about what is true.
+
+TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+
+
+async def _form(request: Request) -> dict[str, str]:
+    """Parse an urlencoded form body without adding a multipart dependency.
+
+    `python-multipart` is what FastAPI wants for `Form(...)`, and it is a
+    dependency this project does not have. These forms are all simple
+    urlencoded fields, and the standard library parses those, so the
+    dependency buys nothing here.
+    """
+    raw = (await request.body()).decode("utf-8", "replace")
+    return {
+        key: values[0]
+        for key, values in urllib.parse.parse_qs(raw, keep_blank_values=True).items()
+    }
+
+
+def _page(
+    request: Request,
+    template: str,
+    context: dict[str, Any],
+    *,
+    status_code: int = 200,
+    caller: Optional[auth.Caller] = None,
+    session_token: Optional[str] = None,
+) -> Any:
+    base = {"request": request, "signed_in": caller is not None}
+    if caller is not None and session_token:
+        base["email"] = caller.email
+        base["csrf"] = browser.csrf_token(session_token)
+    return TEMPLATES.TemplateResponse(
+        request=request, name=template, context={**base, **context},
+        status_code=status_code,
+    )
+
+
+def _browser_caller(request: Request) -> tuple[Optional[auth.Caller], Optional[str]]:
+    """Who is signed in on this browser, if anybody.
+
+    Returns the caller and the raw session token, because the token is what a
+    form token is bound to. Never raises: a stale or forged cookie means
+    signed out, not an error page.
+    """
+    token = browser.session_from_cookie(request)
+    if not token:
+        return None, None
+    try:
+        return auth.authenticate(token), token
+    except auth.InvalidCredential:
+        return None, None
+
+
+def _signed_in_or_redirect(request: Request):
+    caller, token = _browser_caller(request)
+    if caller is None:
+        raise _Redirect("/app/signin")
+    return caller, token
+
+
+class _Redirect(Exception):
+    def __init__(self, to: str) -> None:
+        self.to = to
+
+
+@app.exception_handler(_Redirect)
+def _handle_redirect(request: Request, exc: _Redirect):
+    return RedirectResponse(exc.to, status_code=303)
+
+
+@app.get("/app/signin", response_class=HTMLResponse)
+def ui_signin(request: Request):
+    caller, _ = _browser_caller(request)
+    if caller is not None:
+        return RedirectResponse("/app", status_code=303)
+    return _page(request, "signin.html", {})
+
+
+@app.post("/app/signin")
+async def ui_request_code(request: Request):
+    """Ask for a code. Answers the same way whatever the address.
+
+    No CSRF token is required here and that is deliberate: there is no session
+    to protect yet, and demanding one would mean minting a token for an
+    anonymous visitor. The worst a forged submission achieves is causing an
+    email to an address the attacker already knew.
+    """
+    form = await _form(request)
+    address = (form.get("email") or "").strip()
+    if not address:
+        return _page(
+            request, "signin.html", {"error": "Enter your email address."},
+            status_code=400,
+        )
+    if not email_module.is_configured():
+        logger.error("a sign-in was attempted but this deployment has no mail provider")
+        return _page(
+            request,
+            "signin.html",
+            {"error": (
+                "This service cannot send email at the moment, so no sign-in "
+                "code can be delivered. This is a fault on our side, not a "
+                "problem with your address."
+            )},
+            status_code=503,
+        )
+    try:
+        # Returns `issued=False` for an address with no account rather than
+        # raising, which is the enumeration defence: this route cannot tell
+        # the difference and so cannot leak it. There is deliberately no
+        # `except InvalidCredential` here - it would be dead code that looked
+        # like it was doing that work.
+        auth.request_login(address)
+    except auth.RateLimited:
+        # This one is real, and reachable. The limit counts live tokens, which
+        # only exist for an address that has an account, so being told you are
+        # rate limited does confirm the address - but that is true of the API
+        # too and is documented where the limit lives. Saying nothing here
+        # would mean a 500 for a customer who simply asked twice.
+        logger.info("a sign-in request was rate limited")
+        return _page(
+            request,
+            "signin.html",
+            {"error": (
+                "A code was requested for that address very recently. Check "
+                "your email, including spam, before asking again."
+            )},
+            status_code=429,
+        )
+    # No form token on the code page, deliberately, and the reasoning is the
+    # same one that removed the dead handler above: a token nothing verifies
+    # is theatre, and this one could not be verified. A pre-session CSRF token
+    # has nothing to bind to - there is no session yet - so an attacker can
+    # mint a matching pair as easily as the customer can.
+    #
+    # What remains is login CSRF: somebody tricking a visitor into submitting
+    # *their* code and signing the visitor into the attacker's account. The
+    # code is single use and typed by hand from the person's own mailbox,
+    # which makes the attack awkward rather than impossible; closing it
+    # properly needs a pre-auth cookie, which is a thing to build when there
+    # is a reason to, not a comment to leave looking solved.
+    return _page(request, "code.html", {})
+
+
+@app.post("/app/code")
+async def ui_exchange_code(request: Request):
+    form = await _form(request)
+    code = (form.get("code") or "").strip()
+    try:
+        token, caller = auth.exchange_login_token(code)
+    except auth.InvalidCredential:
+        return _page(
+            request,
+            "code.html",
+            {"error": "That code is not valid. Codes are single use and expire."},
+            status_code=400,
+        )
+    response = RedirectResponse("/app", status_code=303)
+    response.set_cookie(value=token, **browser.cookie_settings())
+    return response
+
+
+@app.post("/app/signout")
+async def ui_signout(request: Request):
+    caller, token = _browser_caller(request)
+    if caller is not None and token:
+        form = await _form(request)
+        try:
+            browser.check_csrf(token, form.get(browser.CSRF_FIELD))
+        except browser.CsrfInvalid:
+            # A forged sign-out is only a nuisance, but it is still somebody
+            # else deciding what this session does, so it is refused.
+            raise HTTPException(status_code=403, detail="invalid form token")
+        auth.revoke_session(caller)
+    response = RedirectResponse("/app/signin", status_code=303)
+    response.delete_cookie(browser.COOKIE_NAME, path="/")
+    return response
+
+
+@app.get("/app", response_class=HTMLResponse)
+def ui_sites(request: Request):
+    caller, token = _signed_in_or_redirect(request)
+    with tenant_session(caller.org_id) as session:
+        sites = repository.sites_of_org(session)
+        plan = repository.plan_for_org(session, caller.org_id)
+        rows = [
+            {
+                "id": site.id,
+                "origin": site.origin,
+                "verified_at": site.verified_at,
+                "last_run_at": site.last_run_at,
+            }
+            for site in sites
+        ]
+    return _page(
+        request,
+        "sites.html",
+        {"sites": rows, "plan": plan.name},
+        caller=caller,
+        session_token=token,
+    )
+
+
+@app.get("/app/sites/{site_id}", response_class=HTMLResponse)
+def ui_site(request: Request, site_id: uuid.UUID):
+    caller, token = _signed_in_or_redirect(request)
+    size = page_size("GET /sites/{site_id}/findings", 50)
+    with tenant_session(caller.org_id) as session:
+        site = repository.get_site(session, site_id)
+        if site is None:
+            # 404 rather than 403, for the same reason the API does: a
+            # different answer would confirm the site exists for somebody.
+            raise HTTPException(status_code=404, detail="no such site")
+        found = repository.findings_for_site(session, site_id, limit=size)
+        counts = repository.count_findings_for_site(session, site_id)
+        rows = [_finding_out(row) for row in found]
+        total = sum(counts.values())
+        view = {"origin": site.origin, "verified_at": site.verified_at}
+    return _page(
+        request,
+        "findings.html",
+        {
+            "site": view,
+            "findings": rows,
+            "total": total,
+            "has_more": total > len(rows),
+        },
+        caller=caller,
+        session_token=token,
+    )

@@ -19,6 +19,10 @@ dependencies = [
   # Our API layer.
   "fastapi>=0.120.0,<1.0.0",
   "uvicorn>=0.38.0,<1.0.0",
+  # The browser UI (milestone 24). Server-rendered, so no Node toolchain and
+  # no second deploy target; autoescaping is why a template engine rather
+  # than string formatting.
+  "jinja2>=3.1.6,<4.0.0",
   "pydantic>=2.12.0,<3.0.0",
   # Persistence. psycopg 3 ("psycopg[binary]") rather than psycopg2: SQLAlchemy
   # 2.x drives it through the postgresql+psycopg dialect, which app/db.py

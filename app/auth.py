@@ -31,10 +31,12 @@ says "no such account" is an account enumerator with extra steps.
 
 **What this module does not do.** It stores no password and has no password
 code path, so there is nothing here to brute-force, no reset flow to abuse, and
-no hashing parameters to get wrong. It does not issue cookies either: there is
-no browser application yet, and a `Set-Cookie` with no front end to receive it
-would mean inventing a CSRF story for a surface that does not exist. Callers
-send `Authorization: Bearer <token>`.
+no hashing parameters to get wrong. It does not issue cookies either, and that
+is still true now that a browser application exists (milestone 24): the cookie
+and the CSRF story live in `app/browser.py`, a layer on top, so this module's
+claims and its tests are unchanged by their arrival. Callers of *this* module
+send `Authorization: Bearer <token>`; how a browser carries one is not decided
+here.
 
 **Why the emailed link is a code and not a URL to click.** A single-use token
 in a GET URL is consumed by whatever fetches it first, and in a modern mailbox

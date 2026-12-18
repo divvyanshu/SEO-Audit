@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Enter your code — SEO Agent{% endblock %}
+{% block body %}
+<h1>Check your email</h1>
+<p class="sub">
+  If that address has an account, a sign-in code is on its way. The code is
+  typed in here rather than clicked in the email, so a scanner that opens your
+  mail cannot use it up before you do.
+</p>
+<form method="post" action="/app/code">
+  <div class="card">
+    <label for="code">Sign-in code</label>
+    <input id="code" name="code" type="text" required autocomplete="one-time-code"
+           autofocus spellcheck="false">
+  </div>
+  <button type="submit">Sign in</button>
+</form>
+{% endblock %}
