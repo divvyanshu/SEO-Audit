@@ -14,7 +14,9 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
-from app import auth, backlinks, oauth, repository
+import datetime as dt
+
+from app import auth, backlinks, billing, metering, oauth, repository
 from app.db import admin_session, tenant_session
 from app.findings import AuditResult, Finding, fingerprint
 from app.models import TENANT_KEY, TENANT_TABLES, Finding as FindingRow, Site
@@ -112,6 +114,19 @@ def seeded(two_orgs):
             # An uploaded links export, so the off-page tables hold rows for
             # both orgs too. One tenant's backlink profile is commercially
             # sensitive in its own right: it names who will link to them.
+            # An invoice with its lines, so the billing tables hold rows for
+            # both orgs. Same anti-vacuity reason, and a pointed one here:
+            # these rows say what a customer was charged, so a leak would
+            # show one tenant another's revenue.
+            billing.draft_invoice(
+                session,
+                org_id=org_id,
+                period_start=dt.datetime(2026, 11, 1, tzinfo=dt.timezone.utc),
+                period_end=dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc),
+                plan=metering.PLANS["growth"],
+                pages_used=5_300,
+            )
+
             repository.record_backlink_import(
                 session,
                 site_id=site_id,

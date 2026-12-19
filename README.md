@@ -43,6 +43,7 @@ finally be exposed to the people it is for.
 | 24. Browser UI | **done** (server-rendered sign-in, sites and findings; httpOnly cookie, CSRF) |
 | 25. Self-serve site setup | **done** (add a site, prove ownership, ask for a run — from the browser) |
 | 26. Self-serve signup | **done** (a stranger can create an account; org exists only after the address is proved) |
+| 27. Billing | **done** (invoices derived from usage and frozen; no provider, and the default refuses) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -497,6 +498,56 @@ name there when competitor gap analysis is worth paying for. It is declared
 rather than assumed because an index measures a different thing from Search
 Console, and a profile mixing the two with no column saying which is which is
 a number nobody can check.
+
+## Billing, without the ability to charge
+
+Every earlier milestone could say that **nothing here charges anybody — there
+is no payment credential and no code path that could use one**. That claim
+survives this one, and in a stronger form than "not got round to it".
+
+A bill and a charge are different work. This does the bill: what is owed, for
+which period, derived from what the meter recorded, written down so it cannot
+drift. The charge is a `Provider` with one method, and the only provider in
+the codebase is `NoProvider`, which **raises** — and is the default. A
+deployment that has configured nothing cannot take money, and finds that out
+as an exception where money would have moved, not as a silent success. Tests
+assert there is no payment SDK imported anywhere in `app/`, no HTTP in
+`app/billing.py`, and that the module reads no credential from the
+environment.
+
+Three rules carry the rest.
+
+**An issued invoice is immutable.** `TRANSITIONS` is a table, not a chain of
+ifs that can drift from the sentence above it; `status` moves forward only,
+and a paid invoice cannot be voided, because erasing the record of money that
+moved is not ours to do. Mistakes are corrected by voiding and reissuing.
+
+**A bill is derived from recorded usage, then frozen.** Pointing an invoice at
+live `usage_events` would mean a correction, a backfill or a deleted site
+silently rewrites a bill somebody already paid. So `draft_invoice` computes
+lines once and stores quantity, unit price *and* amount on each — a line with
+only a total cannot be explained, and one with only inputs has to be
+recomputed to be read. The plan name and price are stored too: a bill that
+reprices itself when the rate card changes is not a bill.
+
+**Non-payment reduces what an account may do, and deletes nothing.** Past a
+fourteen-day grace period an org drops to trial *allowances* while every row
+stays where it is. Deleting a late payer's data would be both a commercial
+decision nobody asked for and an irreversible one.
+
+That last rule needed a distinction the codebase did not have.
+`plan_for_org` answers "what did they subscribe to" — what a page shows and
+what an invoice is priced from. The caps need a different question: "what will
+the service do next". Collapsing the two would tell a late customer they are
+"on trial", which is false; they are on growth and behind on a bill. So
+`allowances_for_org` is new, the three caps read it, and nothing else does.
+The answer is derived from the invoices rather than stored as a flag on the
+org, which means paying is the only thing needed to undo it — there is no
+"suspended" bit that can be left set.
+
+Hard-capped plans are never billed for overage. The allowance ran out and runs
+were refused, so there are no pages to charge for; billing them would be
+charging for a refusal.
 
 ## Signup, and the first table that belongs to nobody
 

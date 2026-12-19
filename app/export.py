@@ -38,6 +38,8 @@ from app.models import (
     FindingState,
     Notification,
     OAuthToken,
+    Invoice,
+    InvoiceLine,
     Org,
     Proposal,
     Run,
@@ -171,6 +173,25 @@ TABLES: dict[str, tuple[Any, tuple[str, ...]]] = {
     "backlink_rows": (
         BacklinkRow,
         ("id", "site_id", "import_id", "kind", "key", "links", "sites"),
+    ),
+    # Their billing history. Not optional: a customer who leaves takes the
+    # record of what they were charged, which is the part of this document
+    # they are most likely to need later and the part we have least right to
+    # keep from them.
+    "invoices": (
+        Invoice,
+        (
+            "id", "period_start", "period_end", "plan", "plan_price_micros",
+            "total_micros", "status", "issued_at", "paid_at", "voided_at",
+            "void_reason", "created_at",
+        ),
+    ),
+    "invoice_lines": (
+        InvoiceLine,
+        (
+            "id", "invoice_id", "kind", "description", "quantity",
+            "unit_micros", "amount_micros", "position",
+        ),
     ),
 }
 

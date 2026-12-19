@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import crypto, metering, oauth, proposals, verification
+from app import billing, crypto, metering, oauth, proposals, verification
 from app.findings import AuditResult
 from app.db import current_org
 from app.models import (
@@ -1531,6 +1531,26 @@ def plan_for_org(session: Session, org_id: uuid.UUID) -> metering.Plan:
     return metering.plan_for(org.plan)
 
 
+def allowances_for_org(
+    session: Session, org_id: uuid.UUID, *, now: datetime | None = None
+) -> metering.Plan:
+    """What this org may actually do right now, which is not always its plan.
+
+    Separate from `plan_for_org` on purpose, and the distinction is not
+    pedantic: `plan_for_org` answers "what did they subscribe to", which is
+    what a page shows them and what an invoice is priced from, while this
+    answers "what will the service do next", which is what a cap needs.
+
+    They differ only when an invoice has gone unpaid past the grace period.
+    Telling a late customer they are "on trial" would be false - they are on
+    growth and behind on a bill - so only the caps read this one.
+    """
+    org = org_row(session, org_id)
+    if org is None:
+        raise LookupError(f"org {org_id} not found")
+    return billing.effective_plan(session, org=org, now=now)
+
+
 def set_org_plan(session: Session, org_id: uuid.UUID, plan_name: str) -> Org:
     """Move an org to another plan, validating the name against the rate card."""
     metering.plan_for(plan_name)
@@ -1691,7 +1711,7 @@ def cap_for_gap_lookup(
     """Whether one more paid lookup is allowed. Read before the money moves."""
     return metering.decide_gap_lookups(
         gap_lookups_used_in_period(session, now=now),
-        plan=plan_for_org(session, current_org(session)),
+        plan=allowances_for_org(session, current_org(session)),
     )
 
 
@@ -1725,7 +1745,9 @@ def site_count(session: Session) -> int:
 def cap_for_new_site(
     session: Session, org_id: uuid.UUID, *, now: datetime | None = None
 ) -> metering.CapDecision:
-    return metering.decide_sites(site_count(session), plan=plan_for_org(session, org_id))
+    return metering.decide_sites(
+        site_count(session), plan=allowances_for_org(session, org_id)
+    )
 
 
 def cap_for_site_run(
@@ -1742,7 +1764,7 @@ def cap_for_site_run(
     return metering.decide_pages(
         requested,
         used=pages_used_in_period(session, now=now),
-        plan=plan_for_org(session, site.org_id),
+        plan=allowances_for_org(session, site.org_id),
     )
 
 

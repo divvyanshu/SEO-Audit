@@ -871,6 +871,97 @@ class BacklinkRow(Base):
     )
 
 
+class Invoice(Base):
+    """What one org owes for one period, frozen at the moment it was issued.
+
+    Computed from recorded usage and then written down, rather than left as a
+    query over `usage_events`. Those two are not the same thing: a bill that
+    recomputes itself changes when history changes, and history does change -
+    a correction, a backfill, a deleted site. A customer who paid a figure in
+    February must be able to see that figure in August.
+
+    So an issued invoice is immutable. `status` moves forward only, and a
+    mistake is corrected by voiding and issuing a credit, never by editing a
+    row somebody has already paid.
+
+    Amounts are integer micros like every other amount in this codebase. There
+    is no currency column: `metering.CURRENCY` is the one currency, and a
+    column would imply a conversion policy that does not exist.
+    """
+
+    __tablename__ = "invoices"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    # The period this covers, as [start, end), matching `metering.period_bounds`.
+    period_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    period_end: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    # The plan as it was when the invoice was issued, by name and by price.
+    # Stored rather than looked up: the rate card is a living table, and a
+    # bill that reprices itself when we change our prices is not a bill.
+    plan: Mapped[str] = mapped_column(Text, nullable=False)
+    plan_price_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    issued_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    voided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    # Why it was voided, for the person reading it later. Never a secret.
+    void_reason: Mapped[Optional[str]] = mapped_column(Text)
+
+    __table_args__ = (
+        # One invoice per org per period. This is what makes issuing
+        # idempotent: a scheduler that runs twice cannot bill twice.
+        UniqueConstraint("org_id", "period_start", name="uq_invoice_org_period"),
+        Index("ix_invoices_org_period", "org_id", "period_start"),
+        Index("ix_invoices_status", "status"),
+    )
+
+
+class InvoiceLine(Base):
+    """One priced thing on an invoice, with the arithmetic on the row.
+
+    `quantity`, `unit_micros` and `amount_micros` are all stored even though
+    the third is the product of the first two. A line that only holds a total
+    cannot be explained to a customer, and one that only holds inputs has to
+    be recomputed to be read - and recomputing is the thing this table exists
+    to avoid.
+    """
+
+    __tablename__ = "invoice_lines"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    org_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("orgs.id", ondelete="CASCADE"), nullable=False
+    )
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("invoices.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    quantity: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    unit_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    amount_micros: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    __table_args__ = (Index("ix_invoice_lines_invoice", "invoice_id", "position"),)
+
+
 class PendingSignup(Base):
     """Somebody asking for an account, before they have proved the address.
 
@@ -922,6 +1013,8 @@ TENANT_TABLES = (
     "activity",
     "backlink_imports",
     "backlink_rows",
+    "invoices",
+    "invoice_lines",
 )
 
 # How each table's rows are tied to an org, for the RLS policies and for the
@@ -945,6 +1038,8 @@ TENANT_KEY = {
     "auth_sessions": "org_id",
     "api_keys": "org_id",
     "activity": "org_id",
+    "invoices": "org_id",
+    "invoice_lines": "org_id",
 }
 
 # Tables that belong to nobody, and the reason each one is allowed to.
