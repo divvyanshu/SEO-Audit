@@ -33,7 +33,7 @@ from __future__ import annotations
 from alembic import op
 
 from app.db import APP_ROLE
-from app.models import TENANT_KEY, TENANT_TABLES, Base
+from app.models import GLOBAL_TABLES, TENANT_KEY, TENANT_TABLES, Base
 
 revision = "0001"
 down_revision = None
@@ -89,7 +89,22 @@ def upgrade() -> None:
         )
 
 
+    # Tables that belong to nobody. RLS on, no policy, and deliberately no
+    # FORCE - the three together are the protection, not an unfinished job:
+    #
+    #   app_rw (every request-serving session, via SET LOCAL ROLE) holds
+    #   grants but matches no permissive policy, so it reads nothing;
+    #   the owner (admin_session) is exempt while FORCE is absent, so the one
+    #   path allowed to create an org still works.
+    #
+    # Reverse any of those three and a customer can read every pending signup.
+    for table in GLOBAL_TABLES:
+        op.execute(f"alter table {table} enable row level security")
+
+
 def downgrade() -> None:
+    for table in GLOBAL_TABLES:
+        op.execute(f"alter table {table} disable row level security")
     for table in TENANT_TABLES:
         op.execute(f"drop policy if exists {table}_tenant on {table}")
         op.execute(f"alter table {table} no force row level security")

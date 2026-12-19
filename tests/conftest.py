@@ -24,7 +24,13 @@ from sqlalchemy import text
 from app import crypto
 from app import db as db_module
 from app import models
-from app.models import TENANT_TABLES
+from app.models import GLOBAL_TABLES, TENANT_TABLES
+
+# Every table the schema declares, tenant-scoped or not. Derived rather than
+# hand-kept for the reason the rest of this file is: `pending_signups` is not
+# a tenant table, and with the cleanup keyed on `TENANT_TABLES` alone its rows
+# survived between tests and one test could see another's.
+_ALL_TABLES = tuple(TENANT_TABLES) + tuple(GLOBAL_TABLES)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -103,14 +109,14 @@ def migrated_db(pg_url: str) -> str:
 # One round trip naming the tables that actually hold rows. See `clean_db`.
 _ROWS_SOMEWHERE = " union all ".join(
     f"select '{table}' as t where exists (select 1 from {table})"
-    for table in TENANT_TABLES
+    for table in _ALL_TABLES
 )
 
 # Children before parents, so plain DELETEs do not trip a foreign key.
 _DELETE_ORDER = [
     table.name
     for table in reversed(models.Base.metadata.sorted_tables)
-    if table.name in TENANT_TABLES
+    if table.name in _ALL_TABLES
 ]
 
 # The only sequence in the schema today (`usage_events.id`); everything else
@@ -119,7 +125,7 @@ _DELETE_ORDER = [
 _SERIAL_COLUMNS = [
     (table.name, column.name)
     for table in models.Base.metadata.sorted_tables
-    if table.name in TENANT_TABLES
+    if table.name in _ALL_TABLES
     for column in table.c
     if column.primary_key and column.autoincrement is True
 ]

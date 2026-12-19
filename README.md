@@ -42,6 +42,7 @@ finally be exposed to the people it is for.
 | 23. Spend cap | **done** (hard per-plan ceiling on paid lookups, checked before the call) |
 | 24. Browser UI | **done** (server-rendered sign-in, sites and findings; httpOnly cookie, CSRF) |
 | 25. Self-serve site setup | **done** (add a site, prove ownership, ask for a run — from the browser) |
+| 26. Self-serve signup | **done** (a stranger can create an account; org exists only after the address is proved) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -496,6 +497,75 @@ name there when competitor gap analysis is worth paying for. It is declared
 rather than assumed because an index measures a different thing from Search
 Console, and a profile mixing the two with no column saying which is which is
 a number nobody can check.
+
+## Signup, and the first table that belongs to nobody
+
+A stranger can now create an account. It is the only route in the product an
+unauthenticated stranger can use to cause rows to be written, so its shape
+matters more than its size.
+
+**The org is created when the code is verified, not when the form is sent.**
+Writing the org first would let anybody create unlimited tenants under other
+people's addresses — a tenant table full of junk and somebody else's inbox
+full of our mail. What exists before verification is a `PendingSignup`: cheap,
+expiring, and not a tenant.
+
+**An address that already has an account gets a sign-in code instead.** Not a
+refusal and not a different page. `User.email` is unique system-wide, so "that
+address is taken" is exactly the sentence an enumerator is fishing for. The web
+answer is byte-identical either way; the difference is in the mailbox of
+whoever owns the address, which is the one place it is safe to say. That is
+also why `/app/code` accepts both kinds of code — the person cannot know which
+one they were sent.
+
+Every account starts on `trial`, which allows no paid lookups at all, so a
+signup can never cost money before a human has spoken to us. Nothing in
+`app/signup.py` mints a session: completion calls `auth.request_login` and
+`auth.exchange_login_token`, the same two audited functions the sign-in page
+uses, so there is still exactly one way to create a credential here.
+
+### A new category of table, and the check that was missing
+
+`pending_signups` is the first table in this schema that belongs to no tenant,
+and it has to be — an org does not exist yet. That turned out to be more
+dangerous than it sounds. RLS is generated from `TENANT_TABLES`, the role grant
+is `on all tables in schema public`, and **nothing compared the schema against
+either list**. A table outside `TENANT_TABLES` therefore got no policy while
+`app_rw` kept full grants: every request-serving session could have read every
+pending signup's address.
+
+So the table is declared in a new `GLOBAL_TABLES`, each entry carrying the
+reason it is allowed to be global, and the migration gives those tables RLS
+**enabled, with no policy and deliberately no FORCE**. The three together are
+the protection:
+
+* `app_rw` — every request-serving session, via `SET LOCAL ROLE` — holds grants
+  but matches no permissive policy, so it reads nothing;
+* the owner, which is what `admin_session` connects as, is exempt while FORCE
+  is absent, so the one path allowed to create an org still works.
+
+Reverse any of the three and a customer can read other people's signups. A
+test now asserts every table is in exactly one category, and another reads
+`pending_signups` through a real `tenant_session` and expects nothing back.
+
+The same gap had a second half: `tests/conftest.py` derived its cleanup from
+`TENANT_TABLES`, so rows in the new table survived between tests and one test
+could see another's. It derives from both lists now.
+
+### A patch that reported success without landing
+
+Worth recording because the failure mode is invisible. The migration edit was
+applied by a script that prints per-change progress and writes the file at the
+end. A later assertion in the same script failed, the process died before the
+write, and the change existed only in memory — while the log said it had been
+applied. It was then easy to believe, since the file *did* contain a related
+edit made separately.
+
+What caught it was checking the database rather than the log:
+`relrowsecurity` was still false on a table whose protection I had just
+"applied". Every patch script in this milestone now reads the file back and
+asserts the new text is on disk, and the mutation runner does the same before
+trusting a mutation.
 
 ## The browser UI
 

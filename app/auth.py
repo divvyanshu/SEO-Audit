@@ -89,7 +89,11 @@ LOGIN_BURST_WINDOW = timedelta(minutes=15)
 PREFIX_LOGIN = "lgn"
 PREFIX_SESSION = "ses"
 PREFIX_KEY = "key"
-PREFIXES = (PREFIX_LOGIN, PREFIX_SESSION, PREFIX_KEY)
+# A signup code. Minted here with the others so `new_credential` is the only
+# thing in this codebase that invents a secret, but spent in `app.signup`:
+# this module answers "who is this", and a signup code names nobody yet.
+PREFIX_SIGNUP = "sig"
+PREFIXES = (PREFIX_LOGIN, PREFIX_SESSION, PREFIX_KEY, PREFIX_SIGNUP)
 
 # Bytes of entropy in the secret half. 32 bytes is 256 bits; see the storage
 # note in `app/models.py` for why that makes a plain SHA-256 the right hash.

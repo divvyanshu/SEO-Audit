@@ -71,7 +71,7 @@ from fastapi.templating import Jinja2Templates
 from app import activity, auth, backlinks, browser, catalogue, dataforseo, export, metering
 from app import oauth
 from app import proposals
-from app import repository, runner
+from app import repository, runner, signup
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
@@ -195,6 +195,7 @@ WHOLE_ANSWER: dict[str, str] = {
     # prints the count it did not show.
     "GET /app": "every site the org has; a plan caps how many there can be",
     "GET /app/signin": "a sign-in form, which has nothing to page through",
+    "GET /app/signup": "a form for somebody who has no account yet",
     "GET /app/sites/{site_id}": "one page of findings, which says how many more there are",
     "GET /app/sites/new": "a form, plus the plan's site allowance",
     "GET /app/sites/{site_id}/verify": "the three things a customer may publish",
@@ -1938,6 +1939,11 @@ UNRECORDED_WRITES = {
     # activity line naming the address would undo that in the one place a
     # reader can see it.
     "POST /app/signin": "an unauthenticated request that must not confirm an address exists",
+    # Same reasoning, and the stakes are higher: this is the one route a
+    # stranger can use to cause rows to be written. An activity line naming
+    # the address would undo the enumeration defence, and there is no org to
+    # record it against until the code is spent anyway.
+    "POST /app/signup": "no org exists yet, and naming the address would confirm it",
     # A check is an observation, exactly as the JSON route's is: it reads what
     # the customer published and records the outcome on the site row.
     "POST /app/sites/{site_id}/verify": "observation",
@@ -2709,12 +2715,73 @@ async def ui_request_code(request: Request):
     return _page(request, "code.html", {})
 
 
+@app.get("/app/signup", response_class=HTMLResponse)
+def ui_signup(request: Request):
+    caller, _ = _browser_caller(request)
+    if caller is not None:
+        return RedirectResponse("/app", status_code=303)
+    return _page(request, "signup.html", {})
+
+
+@app.post("/app/signup")
+async def ui_request_signup(request: Request):
+    """Ask for an account.
+
+    No form token, for the same reason the sign-in form has none: there is no
+    session to protect and nothing to bind one to.
+
+    The answer is the code page whatever happened - address taken or not,
+    code sent or not. What differs is which code arrives in the mailbox, and
+    a mailbox is the one place it is safe to tell somebody that their address
+    already has an account.
+    """
+    form = await _form(request)
+    email_address = (form.get("email") or "").strip()
+    org_name = (form.get("org_name") or "").strip()
+
+    def again(message: str, status: int = 400):
+        return _page(
+            request,
+            "signup.html",
+            {"error": message, "email": email_address, "org_name": org_name},
+            status_code=status,
+        )
+
+    if not email_module.is_configured():
+        logger.error("a signup was attempted but this deployment has no mail provider")
+        return again(
+            "This service cannot send email at the moment, so no code can be "
+            "delivered. This is a fault on our side, not a problem with your "
+            "address.",
+            status=503,
+        )
+    try:
+        signup.start(email_address, org_name)
+    except signup.SignupRateLimited as exc:
+        return again(str(exc), status=429)
+    except signup.SignupError as exc:
+        return again(str(exc))
+
+    return _page(request, "code.html", {})
+
+
 @app.post("/app/code")
 async def ui_exchange_code(request: Request):
+    """Spend a code, of either kind.
+
+    One page for both, because the person cannot know which kind they were
+    sent: asking to sign up with an address that already has an account gets
+    a sign-in code, and that is the whole point of answering identically.
+    Tried in order, and a failure of one is not reported differently from a
+    failure of the other.
+    """
     form = await _form(request)
     code = (form.get("code") or "").strip()
     try:
-        token, caller = auth.exchange_login_token(code)
+        if code.startswith(f"{auth.PREFIX_SIGNUP}_"):
+            token, caller = signup.complete(code)
+        else:
+            token, caller = auth.exchange_login_token(code)
     except auth.InvalidCredential:
         return _page(
             request,

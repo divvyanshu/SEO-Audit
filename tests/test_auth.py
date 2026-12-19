@@ -140,8 +140,28 @@ class TestTokens:
             auth.split_token(bad)
 
     def test_the_prefix_says_which_table_to_look_in(self):
-        """So an unknown token is one lookup, not three chances to leak."""
-        assert len(set(auth.PREFIXES)) == 3
+        """So an unknown token is one lookup, not several chances to leak.
+
+        This counted the prefixes before, which was a proxy for the real
+        claim and broke the moment a fourth was added for signup. What
+        matters is not how many there are but that each one names exactly
+        one place to look - so adding a prefix without a home fails here,
+        which is the mistake worth catching.
+        """
+        homes = {
+            auth.PREFIX_LOGIN: "login_tokens",
+            auth.PREFIX_SESSION: "auth_sessions",
+            auth.PREFIX_KEY: "api_keys",
+            auth.PREFIX_SIGNUP: "pending_signups",
+        }
+        assert set(homes) == set(auth.PREFIXES), "a prefix has nowhere to look"
+        assert len(set(auth.PREFIXES)) == len(auth.PREFIXES), "a prefix is reused"
+        assert len(set(homes.values())) == len(homes), "two prefixes share a table"
+
+        from app.models import Base
+
+        for table in homes.values():
+            assert table in Base.metadata.tables, table
 
     def test_a_sign_in_code_lives_shorter_than_a_session(self):
         assert auth.LOGIN_TOKEN_TTL < auth.SESSION_TTL

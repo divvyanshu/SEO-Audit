@@ -871,6 +871,38 @@ class BacklinkRow(Base):
     )
 
 
+class PendingSignup(Base):
+    """Somebody asking for an account, before they have proved the address.
+
+    The first table in this schema that belongs to no tenant, and it has to
+    be: an org does not exist yet, which is the whole point. Writing the org
+    first and verifying later would let anyone create unlimited tenants under
+    other people's addresses, so the row that exists before verification is
+    this one - cheap, expiring, and not a tenant.
+
+    Stored hashed like every other bearer credential here, for the reason
+    `LoginToken` gives: a code that names a person to us is a credential, not
+    a nonce. `email` is deliberately NOT unique - two people may both try an
+    address, and refusing the second would confirm the first.
+    """
+
+    __tablename__ = "pending_signups"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    email: Mapped[str] = mapped_column(Text, nullable=False)
+    org_name: Mapped[str] = mapped_column(Text, nullable=False)
+    secret_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    consumed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_pending_signups_email", "email"),)
+
+
 TENANT_TABLES = (
     "orgs",
     "users",
@@ -913,4 +945,23 @@ TENANT_KEY = {
     "auth_sessions": "org_id",
     "api_keys": "org_id",
     "activity": "org_id",
+}
+
+# Tables that belong to nobody, and the reason each one is allowed to.
+#
+# A table here gets RLS enabled with no policy and no FORCE, which is not an
+# omission but the protection: `tenant_session` does `SET LOCAL ROLE`, so a
+# request-serving session has grants but no permissive policy and reads
+# nothing, while `admin_session` stays the owner and bypasses RLS. Anything
+# that serves a request therefore cannot read this table at all - which is
+# what stops one customer enumerating the addresses of people mid-signup.
+#
+# Adding to this list is a tenancy decision, not a schema detail. A table
+# only belongs here if it cannot have an org, not merely if giving it one
+# would be inconvenient.
+GLOBAL_TABLES = {
+    "pending_signups": (
+        "a signup has no org yet - creating one before the address is proved "
+        "is how a stranger fills the tenant table with other people's emails"
+    ),
 }
