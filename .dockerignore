@@ -1,0 +1,16 @@
+# Keep the build context small and keep local state out of the image.
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+.ruff_cache
+tests
+vendor_tests
+# Never: it is gitignored anyway, but a build context is a second way in.
+.env
+*.sqlite
+*.db

@@ -1,0 +1,93 @@
+# Render blueprint. Two services from one image, and one database.
+#
+# Secrets are `sync: false` throughout: Render then asks for them once, in the
+# dashboard, and they live only there. Nothing in this file is a credential,
+# which is why it can sit in a public repository.
+services:
+  - type: web
+    name: seo-agent-web
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health
+    # Migrations run here and only here. Both services boot from the same
+    # image, and two processes running `alembic upgrade head` against one
+    # database at the same time is how a schema ends up half-applied. A
+    # pre-deploy step runs once per deploy, before either process starts.
+    preDeployCommand: alembic upgrade head
+    envVars:
+      - key: SEO_AGENT_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: seo-agent-db
+          property: connectionString
+      # The envelope-encryption keyring that seals customer credentials.
+      # Generated with `python -c "from app import crypto; print(crypto.generate_key())"`
+      # and pasted in once. Losing it means stored Google connections cannot
+      # be decrypted, so it is backed up outside Render as well.
+      - key: SEO_AGENT_SECRET_KEYS
+        sync: false
+      - key: SEO_AGENT_APP_URL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: EMAIL_REPLY_TO
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_OAUTH_REDIRECT_URI
+        sync: false
+      - key: DATAFORSEO_LOGIN
+        sync: false
+      - key: DATAFORSEO_PASSWORD
+        sync: false
+
+  - type: worker
+    name: seo-agent-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    # The crawler. Same image, different command, and no migration step: the
+    # web service's pre-deploy has already run by the time this starts.
+    dockerCommand: sh -c "python -m app.boot && exec python -m app.worker"
+    envVars:
+      - key: SEO_AGENT_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: seo-agent-db
+          property: connectionString
+      - key: SEO_AGENT_SECRET_KEYS
+        sync: false
+      - key: SEO_AGENT_APP_URL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: EMAIL_REPLY_TO
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        sync: false
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_OAUTH_REDIRECT_URI
+        sync: false
+      # Deliberately present on the worker too, even though nothing scheduled
+      # calls the paid index today: that invariant is enforced in code, and if
+      # it ever changes the worker should fail on an allowance rather than on
+      # a missing variable.
+      - key: DATAFORSEO_LOGIN
+        sync: false
+      - key: DATAFORSEO_PASSWORD
+        sync: false
+
+databases:
+  - name: seo-agent-db
+    plan: basic-256mb
+    postgresMajorVersion: "16"

@@ -11,14 +11,19 @@ survive someone deploying this to see if it runs; a 403 does. Whole-site runs
 have no such escape hatch - they go through `app.runner`, which requires a
 verified site (spec SS6).
 
-**Why `payments_configured` is a constant False.**
+**Why `payments_configured` is asked rather than asserted.**
 
 It is in `/health` next to the other integration flags because the honest
 answer to "can this service charge me?" is a fact an operator should be able
-to read off the deployment, not a thing they have to trust. There is no
+to read off the deployment, not a thing they have to trust. There is still no
 payment credential in this codebase and no code path that could use one; a
-statement is produced for a human to read. The field is there so that the day
-that changes, it changes visibly.
+statement is produced for a human to read.
+
+It used to be a literal `False`, which was true but fragile - a constant
+saying "no payments" would go on saying it after somebody wired a provider in.
+It now asks `billing.payments_configured()`, which reports whether the
+configured provider is the one that refuses. Same answer today, and it stops
+being the answer by itself rather than by somebody remembering to edit it.
 
 **How a route gets an org.** Never from the request. Every authenticated route
 depends on `current_caller`, which resolves a bearer token to a
@@ -71,7 +76,7 @@ from fastapi.templating import Jinja2Templates
 from app import activity, auth, backlinks, browser, catalogue, dataforseo, export, metering
 from app import oauth
 from app import proposals
-from app import repository, runner, signup
+from app import billing, boot, repository, runner, signup
 from app import provisioning, scheduler, verification
 from app.audit import AuditError, audit_url
 from app.db import tenant_session
@@ -86,6 +91,22 @@ app = FastAPI(
     version="0.1.0",
     description="Single-page SEO audit. Whole-site runs require a verified site.",
 )
+
+@app.on_event("startup")
+def refuse_a_misconfigured_production_boot() -> None:
+    """Stop before serving if this is production with an escape hatch open.
+
+    `app/boot.py` says why each setting is fatal. This is the second of two
+    chances to catch it: the container runs `python -m app.boot` before
+    uvicorn binds a socket, which is the one that protects a real deployment,
+    and this covers a process started some other way.
+
+    Nothing happens outside production, so a laptop and the test suite are
+    unaffected - `SEO_AGENT_ENV` has to say `production` before a single
+    check runs.
+    """
+    boot.verify()
+
 
 @app.on_event("startup")
 def warn_about_missing_mail() -> None:
@@ -280,7 +301,11 @@ def health() -> dict[str, Any]:
         "plans": sorted(metering.PLANS),
         "metered_kinds": len(metering.METERED_KINDS),
         "currency": metering.CURRENCY,
-        "payments_configured": False,
+        "payments_configured": billing.payments_configured(),
+        # Names only, never values. Which mode a deployment is in is
+        # operational and worth reporting; what is in a key is not this
+        # endpoint's business, and the full report is `python -m app.boot`.
+        "deployment_mode": boot.mode(),
         "auth_required": True,
         "session_ttl_days": int(auth.SESSION_TTL.total_seconds() // 86400),
     }
@@ -702,7 +727,7 @@ def my_statement(caller: auth.Caller = Depends(current_caller)) -> dict[str, Any
         ],
         "usage": {kind: str(value) for kind, value in sorted(usage.items())},
         "rendered": statement.render(),
-        "payments_configured": False,
+        "payments_configured": billing.payments_configured(),
     }
 
 

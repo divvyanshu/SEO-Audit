@@ -139,6 +139,17 @@ class NoProvider:
         )
 
 
+# The provider this deployment would use. There is one, it refuses, and it is
+# named here so `/health` can report whether payments are configured by asking
+# rather than by asserting a constant that would quietly become false the day
+# somebody wires a real one in.
+DEFAULT_PROVIDER: Provider = NoProvider()
+
+
+def payments_configured(provider: Optional[Provider] = None) -> bool:
+    return not isinstance(provider or DEFAULT_PROVIDER, NoProvider)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -362,6 +373,7 @@ DELINQUENT_PLAN = "trial"
 
 
 __all__ = [
+    "DEFAULT_PROVIDER",
     "DELINQUENT_PLAN",
     "GRACE_PERIOD",
     "LINE_KINDS",
@@ -389,6 +401,7 @@ __all__ = [
     "issue",
     "mark_paid",
     "overdue_invoices",
+    "payments_configured",
     "total_of",
     "void",
 ]

@@ -44,6 +44,7 @@ finally be exposed to the people it is for.
 | 25. Self-serve site setup | **done** (add a site, prove ownership, ask for a run — from the browser) |
 | 26. Self-serve signup | **done** (a stranger can create an account; org exists only after the address is proved) |
 | 27. Billing | **done** (invoices derived from usage and frozen; no provider, and the default refuses) |
+| 28. Deploy config | **done** (one image, two processes; a production boot refuses while an escape hatch is open) |
 
 There is still no caller authentication, so **do not expose this.** The
 arbitrary-URL endpoint is now off unless `SEO_AGENT_ALLOW_UNVERIFIED_AUDIT` is
@@ -498,6 +499,63 @@ name there when competitor gap analysis is worth paying for. It is declared
 rather than assumed because an index measures a different thing from Search
 Console, and a profile mixing the two with no column saying which is which is
 a number nobody can check.
+
+## Deploying it, and the boot that refuses
+
+A deployment fails differently from a bug. A bug is wrong behaviour you can
+see. A misconfigured deployment is *correct* behaviour applied to the wrong
+settings - a fourteen-day session cookie travelling over plain http, a site
+crawled without anybody proving they own it - and at runtime none of that
+looks like a failure. It looks fine. That is what makes it the most expensive
+kind of mistake in this codebase, because every guarantee the earlier
+milestones built is enforced in code that is working exactly as written.
+
+So `app/boot.py` exists to refuse. Both escape hatches in this codebase are
+named there with the guarantee each one drops, and a production process will
+not start while either is on. It is a list of names rather than a clever
+heuristic, because the thing being checked is itself a list of names - and a
+test asserts the list is complete by grepping `app/` for `SEO_AGENT_ALLOW_*`
+and failing if it finds one the module does not know about. A hatch the app
+honours but the check forgets is the entire risk.
+
+`SEO_AGENT_ENV` decides whether to enforce, and only the exact word
+`production` does. A check that guessed "this looks like production" would
+either block a laptop or wave through a server, and both are worse than asking
+the deployment to say which it is.
+
+The refusal happens in the container before uvicorn binds a socket
+(`python -m app.boot && exec uvicorn ...`), because a refusal after the socket
+is open protects nobody - the test asserts that order inside the `CMD` itself.
+The app's startup hook checks again, for a process started some other way. It
+reports every problem at once rather than dying on the first: one problem per
+deploy would mean one redeploy per problem.
+
+Missing mail is a warning, not a refusal. The service genuinely runs without
+Resend, Google or a backlink index - the audit CLI, provisioning and the whole
+test suite do - and refusing to boot over them would be the worse trade. The
+operator is told, which is the part that was missing.
+
+One image runs both processes, differing only in their command, so there is no
+second build to keep in step and no chance of the worker running last week's
+checks. It runs as a non-root user and writes nothing to disk.
+
+**Migrations run in exactly one place.** Both services boot from the same
+image, and two of them running `alembic upgrade head` against one database at
+the same time is how a schema ends up half-applied. It is the web service's
+pre-deploy step, which runs once per deploy before either process starts, and
+a test counts the directives - ignoring the comment that explains why - to
+keep it that way.
+
+Nothing in `render.yaml` is a credential: every secret is `sync: false`, so
+Render asks for it once in the dashboard. A test asserts that the only inline
+value in the file is `SEO_AGENT_ENV: production`, and that neither escape
+hatch is even *named* there - a name in the file is a name somebody can flip.
+
+One thing this milestone corrected: `/health` reported `payments_configured`
+as a literal `False`. True, but fragile - a constant saying "no payments"
+would go on saying it after somebody wired a provider in. It now asks
+`billing.payments_configured()`. Same answer today, and it stops being the
+answer by itself rather than by somebody remembering to edit it.
 
 ## Billing, without the ability to charge
 
