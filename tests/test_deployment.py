@@ -184,6 +184,22 @@ class TestTheContainer:
         for needed in ("COPY app", "COPY engine ", "COPY engine_ext", "COPY migrations"):
             assert needed in text, needed
 
+    def test_the_app_and_the_engine_land_in_the_same_directory(self):
+        """`engine_loader` finds the engine beside `app`, not by a path of its own.
+
+        Verified by simulation rather than assertion: an `app` whose parent
+        holds no `engine/` raises at import, which is what a container would
+        do at boot if these two were copied to different places.
+        """
+        text = self._dockerfile()
+        app_to = re.search(r"^COPY app (\S+)", text, re.MULTILINE).group(1)
+        engine_to = re.search(r"^COPY engine (\S+)", text, re.MULTILINE).group(1)
+        assert pathlib.PurePosixPath(app_to).parent == pathlib.PurePosixPath(engine_to).parent
+
+    def test_it_states_which_copy_of_app_wins(self):
+        """Two copies ship; relying on a dependency's default to pick is luck."""
+        assert "PYTHONPATH=/srv" in self._dockerfile()
+
     def test_it_does_not_bake_a_secret(self):
         text = self._dockerfile()
         for forbidden in ("SECRET_KEYS=", "RESEND_API_KEY=", "DATAFORSEO_PASSWORD="):

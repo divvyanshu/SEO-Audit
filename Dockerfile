@@ -8,7 +8,23 @@ FROM python:3.11-slim AS base
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/srv
+
+# Why PYTHONPATH is set explicitly.
+#
+# `pip install .` installs the `app` package into site-packages, and the COPY
+# below puts a second copy in /srv. Which one wins decides whether the app
+# works at all: `app/engine_loader.py` finds the vendored engine at
+# `Path(__file__).parent.parent / "engine"`, so an `app` imported from
+# site-packages looks for an `engine/` that was never installed there -
+# `engine/` is deliberately not a package - and raises at import.
+#
+# All three entry points happen to put /srv first today: `python -m` prepends
+# the working directory, and uvicorn inserts its `--app-dir`, which defaults
+# to "". That is an accident of a default, not a guarantee, and the failure it
+# would produce ("vendored engine directory not found") names the symptom
+# rather than the cause. So /srv is stated rather than inferred.
 
 WORKDIR /srv
 
